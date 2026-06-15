@@ -1,52 +1,150 @@
-# 🔭 TensorTrace: Local LLM Telemetry & Tracing
+# TensorTrace
 
-> A lightweight, non-invasive telemetry and diagnostic TUI for local transformer models.
+A lightweight, non-invasive telemetry and TUI debugger for local transformer models.
+Hook into llama.cpp or any PyTorch/HuggingFace model and watch every layer execute in real time — attention matrices, activation stats, latency, and anomalies — without touching a single line of model code.
 
-Ever had trouble visualizing how data propagates through the complex layers of a Transformer? Or struggled to understand Attention mechanisms in practice? TensorTrace serves as a real-time, terminal-based diagnostic tool that hooks into local LLM inference engines to visualize network topology, layer latencies, and attention matrices on the fly.
+```
+ [Tab] Cycle Focus  |  [Q] Quit  |  [E] Export JSONL
+╔══ MODEL TOPOLOGY ══════════════╗╔══ LIVE PACKET STREAM ══════════════════════════════════╗
+║ ▼ llama-3-8b                   ║║  ID  │ TIMESTAMP    │ TYPE        │ DEVICE    │ LATENCY ║
+║   ► embed_tokens               ║║  104 │ 21:14:02.110 │ Attn(Self)  │ CUDA[0]   │ 1.2 ms  ║
+║   ▼ layers                     ║║  105 │ 21:14:02.114 │ MLP         │ CUDA[0]   │ 3.5 ms  ║
+║    ▼ layers.1 [pinned]         ║║  106 │ 21:14:02.119 │ LayerNorm   │ CPU       │ 0.4 ms  ║
+║      ● layers.1.self_attn      ║╚════════════════════════════════════════════════════════╝
+╚════════════════════════════════╝
+╔══ ATTENTION MATRIX  head:[0] ════════════════════════════════════════════════════════════╗
+║      0   1   2   3   4   5   6   7                                                       ║
+║   0  █   ░   ░   ░   ░   ░   ░   ░      range:[0.012 → 0.891]  view:[0:7 × 0:7]         ║
+║   1  ▓   █   ░   ░   ░   ░   ░   ░      [n/p] head  [hjkl] pan  [F] fullscreen          ║
+║   2  ▒   ▒   █   ░   ░   ░   ░   ░                                                       ║
+╚══════════════════════════════════════════════════════════════════════════════════════════╝
+╔══ RUNTIME METRICS ═════════════╗╔══ ANOMALY LEDGER ══════════════════════════════════════╗
+║ Layer   : layers.1.self_attn   ║║ ⚠ 21:14:02.114  Outlier Max > 6.0  layers.5.self_attn ║
+║ Shape   : [1, 8, 4096]         ║║ ✖ 21:14:02.891  CUDA OOM Fallback  layers.7.mlp       ║
+║ Sparsity: ████████░░░░  57%    ║╚════════════════════════════════════════════════════════╝
+║ Latency : 1.214 ms  ✓          ║
+╚════════════════════════════════╝
+```
 
-## 🚀 Features
+## Quick start
 
-* **Non-Invasive Hooking:** Intercepts the forward pass to extract metadata and activations from submodules (embeddings, attention, MLP) *without* modifying the underlying model source code.
-* **Real-Time State Capture:** Tracks intermediate states, tensor shapes, activation statistics, and layer latencies as tokens progress through the architecture.
-* **Interactive TUI:** A responsive, keyboard-driven (Vim-style) terminal interface built for rapid navigation and low overhead.
-* **Attention Matrix Visualization:** Live mapping of token-to-token attention weights.
-* **Performance Profiling:** Layer-by-layer execution latency tracking to identify computational bottlenecks.
-* **Runtime Metrics Inspection:** Monitor tensor shapes, sparsity rates, and exact timestamps.
-* **Anomaly Detection (Optional):** Tracks sparsity, mean, and max values to automatically flag numerical anomalies, clipping risks, or outlier features.
+### Prerequisites
+- Linux (Ubuntu 20.04+)
+- CMake 3.16+, GCC 9+ or Clang 10+
+- Git
 
-## 🛠 Tech Stack
+### Build and run
 
-* **Language:** C++
-* **UI Framework:** [FTXUI](https://github.com/ArthurSonzogni/FTXUI) (Functional Terminal User Interface)
-* **Fonts:** NerdFonts (for clean, modern UI symbols)
+```bash
+# unzip and enter
+unzip TensorTrace.zip && cd TensorTrace
 
-## 🖥️ Interface Preview Sample
+# build everything (downloads ftxui automatically, ~2 min first time)
+./scripts/build.sh
 
-The dashboard is designed for high-density information display while maintaining low RAM consumption via fixed-size ring buffers for layer information. 
+# run tests — must see: 15 passed  0 failed
+./scripts/run_tests.sh
 
-Use `Tab` to cycle focus, `j`/`k` to navigate layers, and `Space` to select.
+# run the demo (fake 8-layer transformer + live TUI, no GPU needed)
+./scripts/run_demo.sh
+```
 
-```text
- [Tab]: Cycle Focus  |  [Q]: Quit App
-╔══ █ 1. MODEL TOPOLOGY (Focus Active) ═══════════════╗┌── 2. LIVE PACKET STREAM ──────────────────────────────┐
-║ ▼ llama-3-8b                                        ║│  ID  │ TIMESTAMP    │ LAYER TYPE   │ COMPUTE DEVICE   │
-║   ► embed_tokens                                    ║├──────┼──────────────┼──────────────┼──────────────────┤
-║   ▼ layers                                          ║│  104 │ 21:14:02.110 │ Attn (Self)  │ CUDA [GPU 0]     │
-║    ▶ layers.0                                       ║│  105 │ 21:14:02.114 │ MLP (SwiGLU) │ CUDA [GPU 0]     │
-║    ▼ layers.1  [Active Capture Target]              ║│  106 │ 21:14:02.119 │ Attn (Self)  │ CUDA [GPU 0]     │
-║      ● layers.1.attn ───────────────────────────────╢│  107 │ 21:14:02.122 │ MLP (SwiGLU) │ CUDA [GPU 0]     │
-║      ● layers.1.mlp                                 ║│  108 │ 21:14:02.128 │ LayerNorm    │ CPU (Fallback)   │
-║    ► layers.2                                       ║│      │              │              │                  │ 
-╚═════════════════════════ [Press j/k to Navigate] ═══╝└──────┴──────────────┴──────────────┴──────────────────┘
-┌── 3. ATTENTION MATRIX VISUALIZER (HEAD 0) ───────────────────────────────────────────────────────────────────┐
-│ Tokens:  [I]   [want]  [it]   [to]   [be]   [keyboard] [driven]               Viewport Window: [0-7] x [0-7] │
-│ [I]       ██     ░░     ░░     ░░     ░░        ░░        ░░         ────────────────────────────────────────│
-│ [want]    ▒▒     ██     ░░     ░░     ░░        ░░        ░░            [Focus + F]: Open Fullscreen         │
-│ [it]      ░░     ▒▒     ██     ░░     ░░        ░░        ░░            [Arrows/(h,j,k,l)]: Pan Matrix       │
-│ [to]      ░░     ░░     ▒▒     ██     ░░        ░░        ░░            [+/-]: Change Weight Contrast        │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌── 4. RUNTIME METRICS INSPECTOR ──────────────────────┐┌── 5. NUMERICAL ANOMALY LEDGER ───────────────────────┐
-│ Tensor Shape : [1, 32, 4096]   Dtype: float16        ││ 21:14:02.114 ⚠ Outlier Feature Layer 0: Max > 6.0    │
-│ Sparsity Rate: 🟩🟩🟩🟩🟩🟩🟩🟨⬜⬜⬜⬜⬜ 54.2%     ││ 21:14:02.128 ✖ CUDA OOM Fallback: Processing         │
-│ Latency Delta: 1.142 ms (Within Normal Bounds)       ││ LayerNorm on CPU Host Memory.                        │
-└──────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────┘
+### With a real llama.cpp model
+
+```bash
+./scripts/build.sh --with-llama /path/to/llama.cpp/install
+
+# in your llama.cpp runner, before llama_decode():
+install_ggml_hook(ctx);
+
+# in a second terminal:
+./build/bin/tensortrace
+```
+
+### With a HuggingFace / PyTorch model
+
+```bash
+pip install transformers torch
+python scripts/torch_hook.py \
+    --model meta-llama/Llama-3-8B-Instruct \
+    --prompt "Explain attention in one sentence."
+
+# in a second terminal:
+./build/bin/tensortrace
+```
+
+## TUI controls
+
+| Key | Panel | Action |
+|-----|-------|--------|
+| `Tab` | Global | Cycle focus between panels |
+| `Q` | Global | Quit |
+| `E` | Global | Toggle JSONL export → `/tmp/tensortrace.jsonl` |
+| `j` / `k` | Topology | Navigate layer tree |
+| `Space` | Topology | Expand/collapse node; pin leaf layer to Metrics + Attn |
+| `↑` / `↓` | Stream | Scroll packet history |
+| `n` / `p` | Attention | Next / previous attention head |
+| `h j k l` | Attention | Pan the attention matrix viewport |
+| `F` | Attention | Toggle fullscreen attention panel |
+
+## File map
+
+| File | Purpose |
+|------|---------|
+| `include/shm_protocol.hpp` | Shared data contract: `LayerPacket`, `RingBuffer`, enums, helper strings |
+| `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
+| `src/ggml_bridge.cpp` | Wires llama.cpp's `llama_set_eval_callback` into the hook |
+| `src/tui_app.cpp` → `tensortrace` | Five-panel TUI built with ftxui |
+| `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
+| `scripts/demo_runner.cpp` | Fake 8-layer transformer — realistic timing, causal attention, deliberate anomalies |
+| `scripts/torch_hook.py` | PyTorch `register_forward_hook` shim for HuggingFace models |
+| `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
+
+## Architecture
+
+```
+Model process (llama.cpp or PyTorch)
+  │
+  ├── llama_set_eval_callback()   ← public API, zero source modification
+  │     └── ggml_bridge.cpp
+  │
+  └── register_forward_hook()    ← PyTorch API
+        └── torch_hook.py
+              │
+              ▼
+        hook.cpp  (libtensortrace_hook.so)
+          ├── layer_begin()  → record start timestamp
+          └── layer_end()    → compute stats, detect anomaly, publish packet
+                │
+                ▼
+         /dev/shm/tensortrace   (POSIX shared memory)
+         RingBuffer[512] × LayerPacket   (~2.3 MB fixed)
+                │
+                ▼  poll every 50 ms
+         tensortrace  (TUI process)
+           ├── Panel 1: Model topology tree
+           ├── Panel 2: Live packet stream table
+           ├── Panel 3: Attention matrix heatmap
+           ├── Panel 4: Runtime metrics inspector
+           └── Panel 5: Anomaly ledger
+```
+
+## Anomaly detection
+
+| Condition | Flag | What it means |
+|-----------|------|---------------|
+| `isnan(mean or max)` | `NaNDetected` | Corrupted weights or bad input propagated through softmax |
+| `isinf(max or min)` | `InfDetected` | Overflow in attention logits before scaling |
+| `max > 6.0` | `OutlierMax` | Activation clipping risk, possible bad quantisation step |
+| `min < -6.0` | `OutlierMin` | Same on the negative side |
+| Non-embedding layer on CPU | `OOMFallback` | VRAM exhausted — layer fell back to host memory |
+
+## GitHub setup
+
+```bash
+cd TensorTrace
+git init
+git add .
+git commit -m "init: TensorTrace — transformer telemetry TUI"
+gh repo create TensorTrace --public --source=. --push
+```
