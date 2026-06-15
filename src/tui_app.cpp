@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <deque>
 
 #include "shm_protocol.hpp"
 
@@ -25,53 +26,86 @@
 
 using namespace ftxui;
 
-static constexpr int MAX_STREAM   = 512;
-static constexpr int MAX_ANOMALIES= 256;
-static constexpr int TOPO_ROWS    = 16;
-static constexpr int STREAM_ROWS  = 12;
-static constexpr int ATTN_VR      = 8;
-static constexpr int ATTN_VC      = 16;
+static constexpr int MAX_STREAM    = 512;
+static constexpr int MAX_ANOMALIES = 256;
+static constexpr int TOPO_ROWS     = 16;
+static constexpr int STREAM_ROWS   = 12;
+static constexpr int ATTN_VR       = 8;
+static constexpr int ATTN_VC       = 16;
+static constexpr int FLAME_ROWS    = 16;
+static constexpr int TOKEN_HISTORY = 64;
 
 struct TreeNode {
     std::string full;
     std::string label;
-    int  depth   = 0;
-    bool expanded= true;
-    bool is_leaf = false;
-    int  parent  = -1;
+    int  depth    = 0;
+    bool expanded = true;
+    bool is_leaf  = false;
+    int  parent   = -1;
     std::vector<int> children;
+};
+
+struct LayerStat {
+    uint64_t latency_ns = 0;
+    float    mean       = 0;
+    float    max_val    = 0;
+    float    sparsity   = 0;
+    uint64_t count      = 0;
+};
+
+struct TokenSnapshot {
+    uint64_t token_id = 0;
+    std::map<std::string, LayerStat> layers;
+};
+
+struct CompareEntry {
+    std::string name;
+    int         pkt_id = -1;
 };
 
 struct State {
     std::mutex mu;
 
-    std::vector<LayerPacket> stream;
-    std::vector<LayerPacket> anomalies;
-    std::vector<TreeNode>    tree;
+    std::vector<LayerPacket>  stream;
+    std::vector<LayerPacket>  anomalies;
+    std::vector<TreeNode>     tree;
     std::map<std::string,int> tree_idx;
-    std::vector<int>         vis;
+    std::vector<int>          vis;
 
-    int  panel      = 0;
-    int  topo_cur   = 0;
-    int  topo_scroll= 0;
-    int  str_scroll = 0;
-    int  attn_head  = 0;
-    int  attn_pr    = 0;
-    int  attn_pc    = 0;
-    bool attn_full  = false;
-    int  sel_id     = -1;
+    std::map<std::string, LayerStat>  flame_data;
+    std::deque<TokenSnapshot>         token_history;
+    uint64_t                          token_counter = 0;
+    std::string                       last_first_layer;
+
+    CompareEntry cmp_a;
+    CompareEntry cmp_b;
+    bool         compare_mode = false;
+    bool         picking_cmp  = false;
+
+    int  panel       = 0;
+    int  topo_cur    = 0;
+    int  topo_scroll = 0;
+    int  str_scroll  = 0;
+    int  attn_head   = 0;
+    int  attn_pr     = 0;
+    int  attn_pc     = 0;
+    bool attn_full   = false;
+    int  flame_scroll= 0;
+    int  sel_id      = -1;
 
     uint64_t rhead      = 0;
     uint64_t total_seen = 0;
     bool     shm_ok     = false;
-    bool     exporting  = false;
+    bool     exp_jsonl  = false;
+    bool     exp_csv    = false;
 };
 
 static RingBuffer*       g_ring = nullptr;
 static int               g_fd   = -1;
 static State             g_st;
 static std::atomic<bool> g_run {true};
-static std::ofstream     g_exp;
+static std::ofstream     g_jsonl;
+static std::ofstream     g_csv;
 
 static bool shm_attach() {
     int fd = shm_open(SHM_NAME, O_RDWR, 0666);
@@ -102,9 +136,9 @@ static std::string fmt_clock(uint64_t ns) {
 
 static std::string fmt_lat(uint64_t ns) {
     char b[24];
-    if      (ns < 1000ULL)    snprintf(b, sizeof(b), "%llu ns",   (unsigned long long)ns);
-    else if (ns < 1000000ULL) snprintf(b, sizeof(b), "%.2f us",   ns/1000.0);
-    else                      snprintf(b, sizeof(b), "%.3f ms",   ns/1000000.0);
+    if      (ns < 1000ULL)    snprintf(b, sizeof(b), "%llu ns",  (unsigned long long)ns);
+    else if (ns < 1000000ULL) snprintf(b, sizeof(b), "%.2f us",  ns/1000.0);
+    else                      snprintf(b, sizeof(b), "%.3f ms",  ns/1000000.0);
     return b;
 }
 
@@ -114,7 +148,7 @@ static std::string fmt_float(float v, int prec=4) {
 
 static std::string shape_str(const LayerPacket& p) {
     std::string s = "[";
-    for (int i = 0; i < p.ndim; i++) { if (i) s+=","; s+=std::to_string(p.shape[i]); }
+    for (int i=0; i<p.ndim; i++) { if (i) s+=","; s+=std::to_string(p.shape[i]); }
     return s + "]";
 }
 
@@ -122,7 +156,7 @@ static std::string sparsity_bar(float s, int w=14) {
     int filled = std::min(w, (int)(s*w));
     std::string b;
     for (int i=0; i<filled; i++) b += "\xe2\x96\x88";
-    for (int i=filled; i<w; i++) b += "\xe2\x96\x91";
+    for (int i=filled; i<w;  i++) b += "\xe2\x96\x91";
     return b;
 }
 
@@ -141,12 +175,10 @@ static void topo_insert(const char* full_name) {
     std::string full(full_name);
     if (g_st.tree_idx.count(full)) return;
     if (g_st.tree.size() >= 512)   return;
-
     std::vector<std::string> parts;
     std::stringstream ss(full);
     std::string tok;
     while (std::getline(ss, tok, '.')) parts.push_back(tok);
-
     std::string path;
     int parent = -1;
     for (size_t i=0; i<parts.size(); i++) {
@@ -169,23 +201,69 @@ static void topo_insert(const char* full_name) {
     rebuild_vis();
 }
 
-static void export_pkt(const LayerPacket& p) {
-    if (!g_exp.is_open()) return;
-    g_exp << "{\"id\":" << p.packet_id
-          << ",\"ts\":"  << p.timestamp_ns
-          << ",\"lat\":" << p.latency_ns
-          << ",\"name\":\"" << p.layer_name << "\""
-          << ",\"kind\":" << (int)p.kind
-          << ",\"dev\":"  << (int)p.device
-          << ",\"dtype\":"<< (int)p.dtype
-          << ",\"shape\":[";
-    for (int i=0; i<p.ndim; i++) { if (i) g_exp<<","; g_exp<<p.shape[i]; }
-    g_exp << "],\"mean\":"     << p.mean
-          << ",\"max\":"       << p.max_val
-          << ",\"min\":"       << p.min_val
-          << ",\"sparsity\":"  << p.sparsity
-          << ",\"anomaly\":"   << (int)p.anomaly
-          << "}\n";
+static void update_flame(const LayerPacket& p) {
+    auto& s = g_st.flame_data[p.layer_name];
+    s.latency_ns = (s.count == 0)
+        ? p.latency_ns
+        : (uint64_t)((s.latency_ns * s.count + p.latency_ns) / (s.count + 1));
+    s.mean     = (s.count == 0) ? p.mean     : (s.mean     * s.count + p.mean)     / (s.count+1);
+    s.max_val  = (s.count == 0) ? p.max_val  : std::max(s.max_val,  p.max_val);
+    s.sparsity = (s.count == 0) ? p.sparsity : (s.sparsity * s.count + p.sparsity) / (s.count+1);
+    s.count++;
+}
+
+static void update_token_tracking(const LayerPacket& p) {
+    std::string name(p.layer_name);
+    if (g_st.last_first_layer.empty() && !g_st.flame_data.empty())
+        g_st.last_first_layer = g_st.flame_data.begin()->first;
+
+    if (name == g_st.last_first_layer && g_st.token_counter > 0) {
+        if ((int)g_st.token_history.size() >= TOKEN_HISTORY)
+            g_st.token_history.pop_front();
+        TokenSnapshot snap;
+        snap.token_id = g_st.token_counter;
+        for (auto& [k,v] : g_st.flame_data) snap.layers[k] = v;
+        g_st.token_history.push_back(snap);
+    }
+
+    if (name == g_st.last_first_layer || g_st.last_first_layer.empty())
+        g_st.token_counter++;
+}
+
+static void export_jsonl(const LayerPacket& p) {
+    if (!g_jsonl.is_open()) return;
+    g_jsonl << "{\"id\":" << p.packet_id
+            << ",\"ts\":"  << p.timestamp_ns
+            << ",\"lat\":" << p.latency_ns
+            << ",\"name\":\"" << p.layer_name << "\""
+            << ",\"kind\":" << (int)p.kind
+            << ",\"dev\":"  << (int)p.device
+            << ",\"dtype\":"<< (int)p.dtype
+            << ",\"shape\":[";
+    for (int i=0; i<p.ndim; i++) { if(i) g_jsonl<<","; g_jsonl<<p.shape[i]; }
+    g_jsonl << "],\"mean\":"    << p.mean
+            << ",\"max\":"      << p.max_val
+            << ",\"min\":"      << p.min_val
+            << ",\"sparsity\":" << p.sparsity
+            << ",\"anomaly\":"  << (int)p.anomaly
+            << "}\n";
+}
+
+static void export_csv(const LayerPacket& p) {
+    if (!g_csv.is_open()) return;
+    g_csv << p.packet_id    << ","
+          << p.timestamp_ns << ","
+          << p.latency_ns   << ","
+          << "\"" << p.layer_name << "\","
+          << layer_kind_str(p.kind) << ","
+          << device_kind_str(p.device, p.device_index) << ","
+          << dtype_str(p.dtype)     << ","
+          << p.mean    << ","
+          << p.max_val << ","
+          << p.min_val << ","
+          << p.sparsity<< ","
+          << (int)p.anomaly
+          << "\n";
 }
 
 static void poll_thread() {
@@ -198,16 +276,23 @@ static void poll_thread() {
                 LayerPacket pkt = g_ring->slots[g_st.rhead % RING_CAPACITY];
                 g_st.rhead++;
                 g_st.total_seen++;
+
                 g_st.stream.push_back(pkt);
                 if ((int)g_st.stream.size() > MAX_STREAM)
                     g_st.stream.erase(g_st.stream.begin());
+
                 if (pkt.anomaly != AnomalyFlag::None) {
                     g_st.anomalies.push_back(pkt);
                     if ((int)g_st.anomalies.size() > MAX_ANOMALIES)
                         g_st.anomalies.erase(g_st.anomalies.begin());
                 }
+
                 topo_insert(pkt.layer_name);
-                if (g_st.exporting) export_pkt(pkt);
+                update_flame(pkt);
+                update_token_tracking(pkt);
+
+                if (g_st.exp_jsonl) export_jsonl(pkt);
+                if (g_st.exp_csv)   export_csv(pkt);
             }
             g_st.shm_ok = true;
         }
@@ -238,6 +323,14 @@ static Color anom_col(AnomalyFlag f) {
     }
 }
 
+static Color lat_color(uint64_t ns, uint64_t max_ns) {
+    if (max_ns == 0) return Color::GrayDark;
+    float ratio = (float)ns / (float)max_ns;
+    if (ratio > 0.75f) return Color::Red;
+    if (ratio > 0.40f) return Color::Yellow;
+    return Color::Green;
+}
+
 static std::string attn_glyph(float v, float lo, float hi) {
     if (hi <= lo) return " ";
     float n = (v-lo)/(hi-lo);
@@ -262,7 +355,7 @@ static Element panel_topology() {
     if (g_st.vis.empty()) {
         rows.push_back(text("  waiting for model data...") | dim | color(Color::GrayDark));
         rows.push_back(filler());
-        rows.push_back(text(" [j/k] nav  [Space] expand/pin") | dim | color(Color::GrayDark));
+        rows.push_back(text(" [j/k] nav  [Spc] expand  [C] compare") | dim | color(Color::GrayDark));
         return vbox(std::move(rows)) | border;
     }
 
@@ -271,24 +364,36 @@ static Element panel_topology() {
     int s   = g_st.topo_scroll;
     int end = std::min(n, s + TOPO_ROWS);
 
-    for (int vi = s; vi < end; vi++) {
+    for (int vi=s; vi<end; vi++) {
         const TreeNode& nd = g_st.tree[g_st.vis[vi]];
-        std::string indent(nd.depth * 2, ' ');
+        std::string indent(nd.depth*2, ' ');
         std::string arrow = nd.is_leaf ? " \xe2\x97\x8f" : (nd.expanded ? " \xe2\x96\xbc" : " \xe2\x96\xba");
-        std::string line  = indent + arrow + " " + nd.label;
+
+        bool is_cmp_a = (nd.full == g_st.cmp_a.name);
+        bool is_cmp_b = (nd.full == g_st.cmp_b.name);
+        std::string tag = is_cmp_a ? " [A]" : (is_cmp_b ? " [B]" : "");
+        std::string line = indent + arrow + " " + nd.label + tag;
+
         bool is_cur = (vi == cur);
-        Element e = text(line);
-        if      (is_cur)    e = e | bold | color(Color::Black) | bgcolor(Color::Cyan);
-        else if (nd.is_leaf)e = e | color(Color::GreenLight);
-        else if (nd.depth==0)e= e | bold | color(Color::White);
+        Element e   = text(line);
+        if      (is_cur && g_st.picking_cmp) e = e | bold | color(Color::Black) | bgcolor(Color::Yellow);
+        else if (is_cur)     e = e | bold | color(Color::Black) | bgcolor(Color::Cyan);
+        else if (is_cmp_a)   e = e | bold | color(Color::Yellow);
+        else if (is_cmp_b)   e = e | bold | color(Color::Magenta);
+        else if (nd.is_leaf) e = e | color(Color::GreenLight);
+        else if (nd.depth==0)e = e | bold | color(Color::White);
         else                 e = e | color(Color::GrayLight);
         rows.push_back(e);
     }
+
     if (n > end)
         rows.push_back(text("  +" + std::to_string(n-end) + " more...") | dim | color(Color::GrayDark));
 
     rows.push_back(filler());
-    rows.push_back(text(" [j/k] nav  [Spc] expand  [Spc on leaf] pin") | dim | color(Color::GrayDark));
+    std::string hint = g_st.picking_cmp
+        ? " picking compare target — [Spc] select  [Esc] cancel"
+        : " [j/k] nav  [Spc] pin  [C] compare [A/B]";
+    rows.push_back(text(hint) | dim | color(g_st.picking_cmp ? Color::Yellow : Color::GrayDark));
     return vbox(std::move(rows)) | border;
 }
 
@@ -320,9 +425,9 @@ static Element panel_stream() {
     int start = end - STREAM_ROWS;
     if (start < 0) start = 0;
 
-    for (int i = end-1; i >= start; i--) {
+    for (int i=end-1; i>=start; i--) {
         const LayerPacket& p = g_st.stream[i];
-        char id_s[8]; snprintf(id_s, sizeof(id_s), " %4llu ", (unsigned long long)(p.packet_id % 10000));
+        char id_s[8]; snprintf(id_s, sizeof(id_s), " %4llu ", (unsigned long long)(p.packet_id%10000));
         bool hi_lat  = p.latency_ns > 5000000ULL;
         bool selected= ((int)p.packet_id == g_st.sel_id);
 
@@ -339,13 +444,12 @@ static Element panel_stream() {
                 | color(p.device==DeviceKind::CUDA ? Color::Green : Color::Yellow)
                 | size(WIDTH, EQUAL, 15),
             text(" \xe2\x94\x82") | color(Color::GrayDark),
-            text(" " + fmt_lat(p.latency_ns))
-                | color(hi_lat ? Color::Red : Color::GrayLight),
+            text(" " + fmt_lat(p.latency_ns)) | color(hi_lat ? Color::Red : Color::GrayLight),
         });
 
-        if      (selected)                    rows.push_back(row | bgcolor(Color::RGB(0,40,70)));
-        else if (p.anomaly != AnomalyFlag::None) rows.push_back(row | bgcolor(Color::RGB(50,10,10)));
-        else                                  rows.push_back(row);
+        if      (selected)                        rows.push_back(row | bgcolor(Color::RGB(0,40,70)));
+        else if (p.anomaly != AnomalyFlag::None)  rows.push_back(row | bgcolor(Color::RGB(50,10,10)));
+        else                                      rows.push_back(row);
     }
 
     rows.push_back(filler());
@@ -384,8 +488,8 @@ static Element panel_attention() {
     }
 
     int R = pkt->attn_rows, C = pkt->attn_cols;
-    int pr = std::min(g_st.attn_pr, std::max(0, R-1));
-    int pc = std::min(g_st.attn_pc, std::max(0, C-1));
+    int pr = std::min(g_st.attn_pr, std::max(0,R-1));
+    int pc = std::min(g_st.attn_pc, std::max(0,C-1));
     int vr = std::min(ATTN_VR, R-pr);
     int vc = std::min(ATTN_VC, C-pc);
 
@@ -427,8 +531,6 @@ static Element panel_attention() {
         text(fmt_float(lo,3)) | color(Color::Blue),
         text("\xe2\x86\x92") | color(Color::GrayDark),
         text(fmt_float(hi,3)) | color(Color::White),
-        text("]  view:[") | dim | color(Color::GrayDark),
-        text(std::to_string(pr)+":"+std::to_string(pr+vr-1)+"  "+std::to_string(pc)+":"+std::to_string(pc+vc-1)) | color(Color::GrayDark),
         text("]") | color(Color::GrayDark),
         filler(),
         text(" [n/p] head  [hjkl] pan ") | dim | color(Color::GrayDark),
@@ -438,10 +540,86 @@ static Element panel_attention() {
 
 static Element panel_metrics() {
     std::lock_guard<std::mutex> lk(g_st.mu);
+
+    if (g_st.compare_mode && g_st.cmp_a.pkt_id >= 0 && g_st.cmp_b.pkt_id >= 0) {
+        const LayerPacket* pa = nullptr;
+        const LayerPacket* pb = nullptr;
+        for (auto& p : g_st.stream) {
+            if ((int)p.packet_id == g_st.cmp_a.pkt_id) pa = &p;
+            if ((int)p.packet_id == g_st.cmp_b.pkt_id) pb = &p;
+        }
+
+        Elements rows;
+        rows.push_back(hbox({
+            text("\xe2\x96\x8c") | color(Color::Cyan),
+            text(" LAYER COMPARE MODE") | bold | color(Color::Cyan),
+            filler(),
+            text(" [C] exit compare ") | dim | color(Color::GrayDark),
+        }));
+        rows.push_back(separator());
+
+        if (!pa || !pb) {
+            rows.push_back(text("  pin both [A] and [B] layers first") | dim | color(Color::GrayDark));
+            rows.push_back(filler());
+            return vbox(std::move(rows)) | border;
+        }
+
+        auto row2 = [&](const std::string& label, const std::string& va, const std::string& vb,
+                        Color ca=Color::White, Color cb=Color::White) {
+            return hbox({
+                text(" " + label) | color(Color::GrayDark) | size(WIDTH, EQUAL, 12),
+                text(va) | color(ca) | size(WIDTH, EQUAL, 16),
+                text("\xe2\x94\x82") | color(Color::GrayDark),
+                text(vb) | color(cb),
+            });
+        };
+
+        rows.push_back(hbox({
+            text(" ") | size(WIDTH, EQUAL, 12),
+            text("[A] " + std::string(pa->layer_name)) | bold | color(Color::Yellow) | size(WIDTH, EQUAL, 16),
+            text("\xe2\x94\x82") | color(Color::GrayDark),
+            text("[B] " + std::string(pb->layer_name)) | bold | color(Color::Magenta),
+        }));
+        rows.push_back(separator());
+
+        rows.push_back(row2("Kind    :", layer_kind_str(pa->kind), layer_kind_str(pb->kind),
+                            kind_col(pa->kind), kind_col(pb->kind)));
+        rows.push_back(row2("Shape   :", shape_str(*pa), shape_str(*pb)));
+        rows.push_back(row2("Dtype   :", dtype_str(pa->dtype), dtype_str(pb->dtype)));
+        rows.push_back(separator());
+
+        bool lat_a_hi = pa->latency_ns > pb->latency_ns;
+        rows.push_back(row2("Latency :", fmt_lat(pa->latency_ns), fmt_lat(pb->latency_ns),
+                            lat_a_hi ? Color::Red : Color::GreenLight,
+                            lat_a_hi ? Color::GreenLight : Color::Red));
+        rows.push_back(row2("Mean    :", fmt_float(pa->mean), fmt_float(pb->mean)));
+        rows.push_back(row2("Max     :", fmt_float(pa->max_val), fmt_float(pb->max_val),
+                            pa->max_val > 6.f ? Color::Red : Color::White,
+                            pb->max_val > 6.f ? Color::Red : Color::White));
+        rows.push_back(row2("Sparsity:", fmt_float(pa->sparsity,2), fmt_float(pb->sparsity,2)));
+
+        float lat_diff = (pb->latency_ns > 0)
+            ? ((float)pa->latency_ns / (float)pb->latency_ns - 1.f) * 100.f
+            : 0.f;
+        char diff_s[32]; snprintf(diff_s, sizeof(diff_s), "%+.1f%%", lat_diff);
+        rows.push_back(separator());
+        rows.push_back(hbox({
+            text(" \xe2\x96\xb3 Latency:") | color(Color::GrayDark) | size(WIDTH, EQUAL, 12),
+            text(diff_s) | bold | color(lat_diff > 0 ? Color::Red : Color::Green),
+            text("  (A vs B)") | color(Color::GrayDark),
+        }));
+        rows.push_back(filler());
+        return vbox(std::move(rows)) | border;
+    }
+
     Elements rows;
     rows.push_back(hbox({
         text("\xe2\x96\x8c") | color(Color::Cyan),
         text(" RUNTIME METRICS") | bold | color(Color::Cyan),
+        filler(),
+        text(g_st.token_counter > 0
+            ? " tok:" + std::to_string(g_st.token_counter) + " "
+            : " ") | dim | color(Color::GrayDark),
     }));
     rows.push_back(separator());
 
@@ -490,6 +668,43 @@ static Element panel_metrics() {
         text(fmt_lat(pkt->latency_ns)) | color(hi_lat ? Color::Red : Color::GreenLight),
         text(hi_lat ? "  \xe2\x9a\xa0 HIGH" : "  \xe2\x9c\x93") | color(hi_lat ? Color::Yellow : Color::GrayDark),
     })));
+
+    if (!g_st.token_history.empty()) {
+        rows.push_back(separator());
+        rows.push_back(text(" TOKEN DRIFT") | bold | color(Color::Cyan));
+        std::string layer_name(pkt->layer_name);
+        int history_count = (int)g_st.token_history.size();
+        if (history_count >= 2) {
+            auto& first = g_st.token_history.front();
+            auto& last  = g_st.token_history.back();
+            auto it_f   = first.layers.find(layer_name);
+            auto it_l   = last.layers.find(layer_name);
+            if (it_f != first.layers.end() && it_l != last.layers.end()) {
+                float sp_drift = it_l->second.sparsity - it_f->second.sparsity;
+                float mx_drift = it_l->second.max_val  - it_f->second.max_val;
+                char sp_s[24], mx_s[24];
+                snprintf(sp_s, sizeof(sp_s), "%+.3f", sp_drift);
+                snprintf(mx_s, sizeof(mx_s), "%+.3f", mx_drift);
+                bool sp_warn = fabsf(sp_drift) > 0.15f;
+                bool mx_warn = fabsf(mx_drift) > 1.0f;
+                rows.push_back(hbox({
+                    text(" Sparsity\xe2\x96\xb3:") | color(Color::GrayDark) | size(WIDTH, EQUAL, 12),
+                    text(sp_s) | color(sp_warn ? Color::Yellow : Color::GrayLight),
+                    text(sp_warn ? "  \xe2\x9a\xa0 drift" : "") | color(Color::Yellow),
+                }));
+                rows.push_back(hbox({
+                    text(" MaxAct\xe2\x96\xb3:") | color(Color::GrayDark) | size(WIDTH, EQUAL, 12),
+                    text(mx_s) | color(mx_warn ? Color::Red : Color::GrayLight),
+                    text(mx_warn ? "  \xe2\x9a\xa0 drift" : "") | color(Color::Red),
+                }));
+                rows.push_back(hbox({
+                    text(" Samples:") | color(Color::GrayDark) | size(WIDTH, EQUAL, 12),
+                    text(std::to_string(history_count) + " tokens") | color(Color::GrayDark),
+                }));
+            }
+        }
+    }
+
     rows.push_back(filler());
     return vbox(std::move(rows)) | border;
 }
@@ -527,11 +742,86 @@ static Element panel_anomalies() {
     return vbox(std::move(rows)) | border;
 }
 
+static Element panel_flame() {
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    Elements rows;
+    rows.push_back(hbox({
+        text("\xe2\x96\x8c") | color(Color::Yellow),
+        text(" LATENCY FLAME GRAPH") | bold | color(Color::Yellow),
+        filler(),
+        text(std::to_string(g_st.flame_data.size()) + " layers ") | dim | color(Color::GrayDark),
+    }));
+    rows.push_back(separator());
+
+    if (g_st.flame_data.empty()) {
+        rows.push_back(text("  collecting data...") | dim | color(Color::GrayDark));
+        rows.push_back(filler());
+        rows.push_back(text(" [j/k] scroll") | dim | color(Color::GrayDark));
+        return vbox(std::move(rows)) | border;
+    }
+
+    uint64_t max_lat = 0;
+    uint64_t total_lat = 0;
+    for (auto& [name, stat] : g_st.flame_data) {
+        if (stat.latency_ns > max_lat) max_lat = stat.latency_ns;
+        total_lat += stat.latency_ns;
+    }
+
+    std::vector<std::pair<uint64_t,std::string>> sorted;
+    for (auto& [name, stat] : g_st.flame_data)
+        sorted.push_back({stat.latency_ns, name});
+    std::sort(sorted.rbegin(), sorted.rend());
+
+    int n   = (int)sorted.size();
+    int s   = g_st.flame_scroll;
+    int end = std::min(n, s + FLAME_ROWS);
+    constexpr int BAR_W = 28;
+
+    for (int i=s; i<end; i++) {
+        auto& [lat, name] = sorted[i];
+        int bar_fill = (max_lat > 0) ? (int)((float)lat / max_lat * BAR_W) : 0;
+        if (bar_fill > BAR_W) bar_fill = BAR_W;
+        float pct = (total_lat > 0) ? (float)lat / total_lat * 100.f : 0.f;
+
+        std::string bar;
+        for (int b=0; b<bar_fill; b++)      bar += "\xe2\x96\x88";
+        for (int b=bar_fill; b<BAR_W; b++)  bar += "\xe2\x96\x91";
+
+        std::string short_name = name.size() > 22 ? "..." + name.substr(name.size()-19) : name;
+        char pct_s[12]; snprintf(pct_s, sizeof(pct_s), "%5.1f%%", pct);
+
+        Color bc = lat_color(lat, max_lat);
+        rows.push_back(hbox({
+            text(" ") ,
+            text(short_name) | color(Color::GrayLight) | size(WIDTH, EQUAL, 22),
+            text(" \xe2\x94\x82 ") | color(Color::GrayDark),
+            text(bar) | color(bc),
+            text(" \xe2\x94\x82 ") | color(Color::GrayDark),
+            text(pct_s) | bold | color(bc),
+            text("  ") ,
+            text(fmt_lat(lat)) | color(Color::GrayDark),
+        }));
+    }
+
+    if (n > end)
+        rows.push_back(text("  +" + std::to_string(n-end) + " more  [j] scroll") | dim | color(Color::GrayDark));
+
+    rows.push_back(separator());
+    rows.push_back(hbox({
+        text("  total inference: ") | color(Color::GrayDark),
+        text(fmt_lat(total_lat)) | bold | color(Color::White),
+        text("   top bottleneck: ") | color(Color::GrayDark),
+        text(sorted.empty() ? "" : sorted[0].second) | bold | color(Color::Red),
+    }));
+    rows.push_back(text(" [j/k] scroll  avg over all captured tokens") | dim | color(Color::GrayDark));
+    return vbox(std::move(rows)) | border;
+}
+
 static Element statusbar() {
-    static const char* names[] = {"TOPOLOGY","STREAM","ATTN","METRICS","ANOMALIES"};
+    static const char* names[] = {"TOPOLOGY","STREAM","ATTN","METRICS","ANOMALIES","FLAME"};
     Elements items;
     items.push_back(text("  ") | color(Color::GrayDark));
-    for (int i=0; i<5; i++) {
+    for (int i=0; i<6; i++) {
         std::string lbl = std::string(" ") + names[i] + " ";
         if (i == g_st.panel)
             items.push_back(text(lbl) | bold | color(Color::Black) | bgcolor(Color::Cyan));
@@ -540,11 +830,12 @@ static Element statusbar() {
         items.push_back(text("  ") | color(Color::GrayDark));
     }
     items.push_back(filler());
-    if (g_st.exporting)
-        items.push_back(text(" \xe2\x97\x8f REC ") | bold | color(Color::Red));
+    if (g_st.exp_jsonl) items.push_back(text(" JSONL ") | bold | color(Color::Red));
+    if (g_st.exp_csv)   items.push_back(text(" CSV ")  | bold | color(Color::Magenta));
     items.push_back(text(g_st.shm_ok ? " \xe2\x97\x8f live " : " \xe2\x97\x8b wait ")
         | color(g_st.shm_ok ? Color::Green : Color::Yellow));
-    items.push_back(text("  [Tab] panel  [E] export  [Q] quit  ") | color(Color::GrayDark));
+    items.push_back(text("  [Tab] panel  [E] JSONL  [V] CSV  [C] compare  [Q] quit  ")
+        | color(Color::GrayDark));
     return hbox(std::move(items)) | bgcolor(Color::RGB(15,15,15));
 }
 
@@ -560,11 +851,12 @@ int main() {
                 panel_topology() | size(WIDTH, EQUAL, 36),
                 panel_stream()   | flex,
             }) | size(HEIGHT, EQUAL, 18),
-            panel_attention() | size(HEIGHT, EQUAL, 14),
+            panel_attention() | size(HEIGHT, EQUAL, 12),
             hbox({
                 panel_metrics()   | flex,
                 panel_anomalies() | flex,
-            }) | size(HEIGHT, EQUAL, 14),
+            }) | size(HEIGHT, EQUAL, 13),
+            panel_flame() | size(HEIGHT, EQUAL, 10),
             statusbar(),
         });
     });
@@ -574,17 +866,44 @@ int main() {
             g_run = false; screen.ExitLoopClosure()(); return true;
         }
         if (e == Event::Tab) {
-            g_st.panel = (g_st.panel + 1) % 5; return true;
+            g_st.panel = (g_st.panel + 1) % 6; return true;
         }
         if (e == Event::Character('e') || e == Event::Character('E')) {
             std::lock_guard<std::mutex> lk(g_st.mu);
-            if (!g_st.exporting) {
-                g_exp.open("/tmp/tensortrace.jsonl", std::ios::app);
-                g_st.exporting = g_exp.is_open();
+            if (!g_st.exp_jsonl) {
+                g_jsonl.open("/tmp/tensortrace.jsonl", std::ios::app);
+                g_st.exp_jsonl = g_jsonl.is_open();
             } else {
-                g_exp.close(); g_st.exporting = false;
+                g_jsonl.close(); g_st.exp_jsonl = false;
             }
             return true;
+        }
+        if (e == Event::Character('v') || e == Event::Character('V')) {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            if (!g_st.exp_csv) {
+                bool new_file = !std::ifstream("/tmp/tensortrace.csv").good();
+                g_csv.open("/tmp/tensortrace.csv", std::ios::app);
+                if (g_csv.is_open() && new_file)
+                    g_csv << "id,timestamp_ns,latency_ns,layer,kind,device,dtype,"
+                          << "mean,max,min,sparsity,anomaly\n";
+                g_st.exp_csv = g_csv.is_open();
+            } else {
+                g_csv.close(); g_st.exp_csv = false;
+            }
+            return true;
+        }
+        if (e == Event::Character('c') || e == Event::Character('C')) {
+            if (g_st.compare_mode) {
+                g_st.compare_mode = false;
+                g_st.picking_cmp  = false;
+            } else {
+                g_st.picking_cmp = true;
+                g_st.panel = 0;
+            }
+            return true;
+        }
+        if (e == Event::Escape && g_st.picking_cmp) {
+            g_st.picking_cmp = false; return true;
         }
 
         int p = g_st.panel;
@@ -593,6 +912,7 @@ int main() {
             std::lock_guard<std::mutex> lk(g_st.mu);
             int n = (int)g_st.vis.size();
             if (!n) return false;
+
             if (e == Event::Character('j') || e == Event::ArrowDown) {
                 if (g_st.topo_cur < n-1) {
                     g_st.topo_cur++;
@@ -610,16 +930,30 @@ int main() {
             if (e == Event::Character(' ')) {
                 int idx = g_st.vis[g_st.topo_cur];
                 TreeNode& nd = g_st.tree[idx];
-                if (!nd.is_leaf) {
+                if (g_st.picking_cmp && nd.is_leaf) {
+                    for (int i=(int)g_st.stream.size()-1; i>=0; i--) {
+                        if (std::string(g_st.stream[i].layer_name) == nd.full) {
+                            if (g_st.cmp_a.pkt_id < 0) {
+                                g_st.cmp_a = {nd.full, (int)g_st.stream[i].packet_id};
+                            } else {
+                                g_st.cmp_b   = {nd.full, (int)g_st.stream[i].packet_id};
+                                g_st.picking_cmp  = false;
+                                g_st.compare_mode = true;
+                                g_st.panel        = 3;
+                            }
+                            break;
+                        }
+                    }
+                } else if (!nd.is_leaf) {
                     nd.expanded = !nd.expanded;
                     rebuild_vis();
                     g_st.topo_cur = std::min(g_st.topo_cur, (int)g_st.vis.size()-1);
                 } else {
                     for (int i=(int)g_st.stream.size()-1; i>=0; i--) {
                         if (std::string(g_st.stream[i].layer_name) == nd.full) {
-                            g_st.sel_id    = (int)g_st.stream[i].packet_id;
-                            g_st.attn_pr   = 0;
-                            g_st.attn_pc   = 0;
+                            g_st.sel_id  = (int)g_st.stream[i].packet_id;
+                            g_st.attn_pr = 0;
+                            g_st.attn_pc = 0;
                             break;
                         }
                     }
@@ -639,13 +973,25 @@ int main() {
         }
 
         if (p == 2) {
-            if (e == Event::Character('f') || e == Event::Character('F')) { g_st.attn_full = !g_st.attn_full; return true; }
+            if (e == Event::Character('f') || e == Event::Character('F')) { g_st.attn_full=!g_st.attn_full; return true; }
             if (e == Event::Character('n')) { g_st.attn_head=(g_st.attn_head+1)%32; g_st.attn_pr=0; g_st.attn_pc=0; return true; }
             if (e == Event::Character('p')) { g_st.attn_head=(g_st.attn_head+31)%32; g_st.attn_pr=0; g_st.attn_pc=0; return true; }
             if (e == Event::Character('h') || e == Event::ArrowLeft)  { if (g_st.attn_pc>0) g_st.attn_pc--; return true; }
             if (e == Event::Character('l') || e == Event::ArrowRight) { g_st.attn_pc++; return true; }
             if (e == Event::Character('k') || e == Event::ArrowUp)    { if (g_st.attn_pr>0) g_st.attn_pr--; return true; }
             if (e == Event::Character('j') || e == Event::ArrowDown)  { g_st.attn_pr++; return true; }
+        }
+
+        if (p == 5) {
+            if (e == Event::Character('j') || e == Event::ArrowDown) {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                int mx = std::max(0, (int)g_st.flame_data.size() - FLAME_ROWS);
+                g_st.flame_scroll = std::min(g_st.flame_scroll+1, mx);
+                return true;
+            }
+            if (e == Event::Character('k') || e == Event::ArrowUp) {
+                g_st.flame_scroll = std::max(0, g_st.flame_scroll-1); return true;
+            }
         }
 
         return false;
@@ -655,6 +1001,7 @@ int main() {
     g_run = false;
     poller.join();
     shm_detach();
-    if (g_exp.is_open()) g_exp.close();
+    if (g_jsonl.is_open()) g_jsonl.close();
+    if (g_csv.is_open())   g_csv.close();
     return 0;
 }
