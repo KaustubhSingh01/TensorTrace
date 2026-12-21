@@ -106,7 +106,9 @@ target_include_directories(tensortrace_hook PRIVATE ${PROJECT_SOURCE_DIR}/includ
 target_link_libraries(tensortrace_hook PRIVATE rt Threads::Threads)
 set_target_properties(tensortrace_hook PROPERTIES
   OUTPUT_NAME "tensortrace_hook"
-  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  CXX_VISIBILITY_PRESET hidden          # only TTRC_API (c_api.h) symbols are exported
+  VISIBILITY_INLINES_HIDDEN ON)
 tensortrace_set_warnings(tensortrace_hook)
 
 add_executable(tensortrace src/tui_app.cpp)
@@ -167,3 +169,10 @@ target_link_libraries(test_ring PRIVATE tensortrace_hook rt)
 set_target_properties(test_ring PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_ring)
 tensortrace_add_test(test_ring test_ring)
+
+add_executable(test_protocol_layout tests/test_protocol_layout.cpp)
+target_include_directories(test_protocol_layout PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test_protocol_layout PRIVATE tensortrace_hook rt Threads::Threads)
+set_target_properties(test_protocol_layout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_protocol_layout)
+tensortrace_add_test(test_protocol_layout test_protocol_layout)
