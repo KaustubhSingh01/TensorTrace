@@ -1,8 +1,26 @@
+# Build trees (every CMake preset builds under build/<preset>/)
 build/
+out/
 *.o
 *.a
 *.so
 compile_commands.json
 .cache/
-/tmp/tensortrace_demo
-/tmp/tensortrace.jsonl
+CMakeUserPresets.json
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Runtime artifacts: never commit traces, exports, dumps or model weights
+*.ttrc
+*.jsonl
+*.perfetto.json
+*.csv
+*.gguf
+*.safetensors

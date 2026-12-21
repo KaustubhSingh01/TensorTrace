@@ -1,0 +1,142 @@
+# TensorTrace v2 — Execution Progress Tracker
+
+**Branch:** `feat/v2-production-upgrade` (created in P0.0 from `0742ec3`)
+**Rule:** Execute tasks strictly in order (`P0.0` → `P5.3`). Mark `[x]` **only** after the task's verification command runs and passes with real output recorded below. Never skip gates or fabricate metrics.
+**SHA convention:** a commit cannot contain its own hash, so each Task Execution Log row is committed with `(this commit)` and the next task's commit backfills the real SHA.
+
+**Legend:** `[ ]` Not started · `[~]` In progress · `[x]` Verified done · `[!]` Blocked / Deferred (explain reason in Blockers table)
+
+---
+
+## Environment Snapshot (fill in P0.0)
+- **Date:** 2026-12-21 22:04 UTC (2026-12-22 local)
+- **Base Commit SHA:** `0742ec3027c5aa8967cb4962c043fe2f5405f528` (`main`, "tui updated Latency_Flame_Graph added")
+- **OS / Kernel:** WSL2 Ubuntu 24.04.2 LTS — `Linux HACKJACK 6.6.87.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Mon Apr 21 17:08:54 UTC 2025 x86_64 GNU/Linux`; 16 cores, 7.4 GiB RAM. Repo lives on Windows `D:` (`/mnt/d`, DrvFS 9p mount **without** `metadata`, so chmod bits are not persisted there).
+- **Compiler / CMake:** `g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0` (ASan/UBSan/TSan runtimes present); `cmake 3.28.3`; `GNU Make 4.3`; `git 2.43.0`. Not installed: clang, ninja, docker, nvcc/CUDA toolkit.
+- **Python / Key Packages:** system `Python 3.12.3` (PEP 668 externally managed; no pip, no `venv` module, no passwordless sudo). `torch`, `transformers`, `accelerate`, `pytest`, `ruff`, `pyarrow`: **not installed** in WSL. Windows-only Conda envs on `D:\ANACONDA` are not usable from WSL. → Project venv via user-space `uv` on D: (P0.2).
+- **GPU / CUDA / VRAM:** NVIDIA GeForce RTX 4050 Laptop GPU, 6141 MiB, driver 580.88, `CUDA Version: 13.0` (visible inside WSL via `nvidia-smi`).
+- **`/dev/shm` Size:** 3.7G tmpfs, 0% used.
+- **Local `llama.cpp` Checkout:** none (searched `/mnt/d` top-level project dirs to depth 6, `~`, `/opt`, `/usr/local`, `/usr/include`). Approved: fetch pinned `v1.2.0` (`7b923e60af99239b876f33c192b736623ab573cf`) into `/mnt/d/tt_deps/llama.cpp` in P2.4.
+- **Storage policy (user rule):** nothing on C: (97% full) or the WSL root fs. All tools/caches/temp under `/mnt/d/tt_cache` (`source /mnt/d/tt_cache/env.sh` sets `TMPDIR`, `UV_*`, `PIP_CACHE_DIR`, `XDG_*`, `HF_HOME`, `TORCH_HOME`, `CUDA_CACHE_PATH`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`), deps in `/mnt/d/tt_deps`, models in `/mnt/d/tt_models`. Free: `/mnt/d` 135G.
+
+---
+
+## Phase Checklist
+
+### Phase 0 — Environment Audit, Build Fixes & CI Guardrails (`tt-phase0`)
+- [x] **P0.0** Environment snapshot, clean `git status`, create branch `feat/v2-production-upgrade`
+- [ ] **P0.1** Fix `scripts/build.sh:20` quote (`L1`), CMake `if(LLAMA_LIB)` / remove unguarded `GGML_USE_CUDA` (`M8`), pin FTXUI commit SHA (`S3-9`), add `CMakePresets.json` & CTest (`S3-10`)
+- [ ] **P0.2** Create `pyproject.toml` with extras `[torch]`, `[parquet]`, `[dev]` (`S3-8`)
+- [ ] **P0.3** Remove `!is_cuda` → `OOMFallback` heuristic & fix `test_ring.cpp:103` (`H4`)
+- [ ] **P0.4** Add `.github/workflows/ci.yml` + minimal CPU `Dockerfile` (`S3-10`)
+- [ ] **GATE 0** `bash -n scripts/*.sh`, Release build, `ctest`, ASan+UBSan pass → tag `tt-phase0`
+
+### Phase 1 — Protocol v2, Crash-Proof Transport, Modular TUI & Live Demo (`tt-phase1`)
+- [ ] **P1.1** `protocol.hpp` + `c_api.h` + refactored `hook.cpp` (seqlock, `static_assert`, `flock`, `0600`, `posix_fallocate`, `CLOCK_REALTIME`, thread-local timing stack, stride-32 attn helper) + `test_protocol_layout.cpp` (`C1`, `C2`, `H3`, `M6`, `M9`, `L5`, `L7`)
+- [ ] **P1.2** `ring_reader.cpp` (`fstat`, overflow check, bounds checks, drop/corrupt tracking, epoch & `(st_dev, st_ino)` reattach, `--from-tail`, session list) (`C2`, `H2`, `M1`, `M10`)
+- [ ] **P1.3** Thread-safe `device_kind_str` (`L4`), RFC-8259 JSONL escaper (`NaN`/`Inf`→`null` + metadata header, `M7`, `S3-7`), CSV exporter, safe private export dir (`L5`)
+- [ ] **P1.4** Modular `session_state.cpp` (`std::deque`, dynamic topology, `uint64_t` IDs, `cmp_a` reset, rolling window drift foundation, exclusive flame totals, multi-head attn cache) + `test_session_and_export.cpp` (`M2`, `M3`, `M10`, `L3`, `L7`)
+- [ ] **P1.5** Python `_ffi.py` calling `libtensortrace_hook.so` via `ctypes` (delete duplicated `_PKT`/classifier) + `test_cross_lang_contract.py` (`C1`, `C2`, `M6`)
+- [ ] **P1.6** Split `tui_app.cpp` + `panels.cpp`, throttled `PostEvent` wake (~25 Hz), async-signal-safe `SIGINT`/`SIGTERM`, seeded 16-layer `demo_runner.cpp` + scripted anomalies, `run_demo.sh`, `test_tui_headless.cpp` (`H1`, `L2`, `L3`, `S3-4`)
+- [ ] **GATE 1** Release + ASan/UBSan + **TSan** (burst/restart/fuzz) + cross-lang pytest + headless TUI tests pass → tag `tt-phase1`
+
+### Phase 2 — Low-Overhead PyTorch Engine & Safe llama.cpp Bridge (`tt-phase2`)
+- [ ] **P2.1** `torch_hook.py` `trace_session` context manager (`try/finally`), Fast mode (re-entrant CUDA Event stack, batched D2H/token, strided on-device stats, zero `randperm`, `kurtosis`, `ActivationSketch`, `SessionMeta`, `TokenBoundary`) (`H5`, `M3`, `M5`, `S3-3`, `S3-5`)
+- [ ] **P2.2** Deep mode real 4D `[B,H,Q,K]` attention capture (`Q==K` prefill + `Q==1` decode), on-device entropy/max/sink mass, multi-head `AttnHead` packets wired to `n`/`p`, SDPA warning fallback (`H6`, `L2`, `S3-5`)
+- [ ] **P2.3** `python/tensortrace/cli.py` (`run-hf` + `--synthetic-tiny`) + `tests/python/test_torch_hook.py` (RNG invariance, hook cleanup, timing order, prefill+decode attn, NaN JSONL, CUDA skipif)
+- [ ] **P2.4** `include/tensortrace/ggml_bridge.h` + safe optional `src/ggml_bridge.cpp` (verify headers first; host check, `tensor_get`, strides, full-tensor strided sampling, dequant `F16`/`BF16`/`Q4_0`/`Q4_K`/`Q8_0`, allowlist `ask`, `examples/llama_cli_example.cpp` — or cleanly mark `[!]` deferred if no local llama.cpp) (`C3`, `H7`, `M8`, `S3-1`, `S3-2`)
+- [ ] **GATE 2** C++/TSan/ASan + `pytest` (CPU mandatory, CUDA if present) + live PyTorch trace verified → tag `tt-phase2`
+
+### Phase 3 — Adaptive Anomaly Engine, `.ttrc` Replay, Diff & Perfetto Export (`tt-phase3`)
+- [ ] **P3.1** Online Welford/EWMA+MAD robust z-score per `(layer, phase)`, bitmask anomaly rules, true rolling-window per-token drift (`H4`, `M2`, `M4`, `S3-5`)
+- [ ] **P3.2** `.ttrc` binary codec (`TTRCFIL1`, JSON manifest, IEEE CRC32) + `record` / `replay` with pause/step controls (`S3-7`)
+- [ ] **P3.3** `diff` engine (latency/stats/entropy deltas + sketch SNR dB, cosine, relative L2, outlier amplification, `--fail-on-nan`, `--max-l2`, `--min-cosine` CI exit codes)
+- [ ] **P3.4** Perfetto / Chrome Trace JSON exporter + optional Python `export-parquet`
+- [ ] **GATE 3** `.ttrc` CRC/truncation fuzz, `diff` math accuracy test, Perfetto JSON validation, adaptive anomaly firing tests pass → tag `tt-phase3`
+
+### Phase 4 — Unified CLI, Benchmarks, Packaging & CI (`tt-phase4`)
+- [ ] **P4.1** Unified `tensortrace` CLI (`list`, `attach`, `record`, `replay`, `diff`, `export`, `demo`)
+- [ ] **P4.2** `cmake --install` + `TensorTraceConfig.cmake` + editable `pip install -e .[dev]` + Docker build check (if Docker available)
+- [ ] **P4.3** `benchmarks/bench_overhead.py` run on actual hardware (Baseline vs Fast vs Deep, greedy token match) (`S3-6`)
+- [ ] **P4.4** Verify `.github/workflows/ci.yml` covers Release, ASan/UBSan, TSan, `bash -n`, `ruff`, `pytest`, CLI smoke test
+- [ ] **GATE 4** Fresh-dir build + install + `demo → record → diff → export → replay` + real benchmark output → tag `tt-phase4`
+
+### Phase 5 — Portfolio Polish & Showcase Readiness (`tt-phase5-portfolio`)
+- [ ] **P5.1** TUI HUD polish (dark high-contrast palette, accurate footer key legend, `?` help overlay, 80×24 resize safety)
+- [ ] **P5.2** Rewrite `README.md` (`L6`), add `docs/PROTOCOL.md` and `docs/PORTFOLIO_DEMO.md`
+- [ ] **P5.3** Final clean audit (`git status`, executable bits, Release + ASan/UBSan + TSan + `pytest` + `ruff`) → tag `v2.0.0-portfolio`
+
+---
+
+## Audit Bug Closure Ledger (27 IDs + 10 §3 Gaps)
+
+| ID | Status | Task | Evidence (Test / File:Line / Commit) |
+|---|---|---|---|
+| C1 | [ ] | P1.1, P1.5 | |
+| C2 | [ ] | P1.1, P1.2 | |
+| C3 | [ ] | P2.4 | |
+| H1 | [ ] | P1.6 | |
+| H2 | [ ] | P1.2 | |
+| H3 | [ ] | P1.1 | |
+| H4 | [ ] | P0.3, P3.1 | |
+| H5 | [ ] | P2.1 | |
+| H6 | [ ] | P2.2 | |
+| H7 | [ ] | P2.4 | |
+| M1 | [ ] | P1.2 | |
+| M2 | [ ] | P1.4, P3.1 | |
+| M3 | [ ] | P1.4, P2.1 | |
+| M4 | [ ] | P3.1 | |
+| M5 | [ ] | P2.1 | |
+| M6 | [ ] | P1.5 | |
+| M7 | [ ] | P1.3 | |
+| M8 | [ ] | P0.1, P2.4 | |
+| M9 | [ ] | P1.1 | |
+| M10 | [ ] | P1.2, P1.4 | |
+| L1 | [ ] | P0.1 | |
+| L2 | [ ] | P1.6, P2.2 | |
+| L3 | [ ] | P1.4, P1.6 | |
+| L4 | [ ] | P1.3 | |
+| L5 | [ ] | P1.1, P1.3 | |
+| L6 | [ ] | P5.2 | |
+| L7 | [ ] | P1.1, P1.4 | |
+| S3-1 | [ ] | P2.4 | |
+| S3-2 | [ ] | P2.4 | |
+| S3-3 | [ ] | P2.1 | |
+| S3-4 | [ ] | P1.6 | |
+| S3-5 | [ ] | P2.1, P2.2, P3.1 | |
+| S3-6 | [ ] | P4.3 | |
+| S3-7 | [ ] | P1.3, P3.2 | |
+| S3-8 | [ ] | P0.2 | |
+| S3-9 | [ ] | P0.1 | |
+| S3-10 | [ ] | P0.4, P4.4 | |
+
+---
+
+## Overhead Benchmark Results (populate ONLY from real runs in P4.3)
+
+| Backend / Model | Mode | tok/s | Overhead % | TTFT (ms) | ITL p50/p95/p99 (ms) | Peak VRAM / RSS | Greedy Match |
+|---|---|---|---|---|---|---|---|
+| Pending run | Baseline | — | 0.0% | — | — | — | — |
+| Pending run | Fast | — | — | — | — | — | — |
+| Pending run | Deep | — | — | — | — | — | — |
+
+---
+
+## Task Execution Log
+
+| Timestamp (UTC) | Task / Gate | Commit SHA | Commands Run | Result Summary |
+|---|---|---|---|---|
+| 2026-12-21 22:04 | P0.0 | (this commit) | `git status --short --branch`; `git log -n 10 --oneline`; WSL: `uname -a`, `g++ --version`, `cmake --version`, `python3 --version`, module probes, `df -h /dev/shm / /mnt/d`, `nvidia-smi`, llama.cpp search; `git switch -c feat/v2-production-upgrade`; added `.gitattributes`; `git add --renormalize .` | Base `0742ec3` clean except the expected untracked `PLAN.md`/`PROGRESS.md`. Snapshot recorded above. Branch created. `.gitattributes` (`eol=lf`) added and the index renormalized; `.gitignore` extended (venv, caches, traces, weights, `CMakeUserPresets.json`). |
+
+---
+
+## Blockers, Deferrals & Decisions Log
+
+| Date | Item | Decision / Reason | Follow-up Required |
+|---|---|---|---|
+| 2026-12-22 | Python env | WSL has no pip/venv and sudo needs a password; user chose user-space `uv` v0.14.0 on D:, venv at `.venv` (copy link mode), all caches under `/mnt/d/tt_cache`. | Done in P0.2 |
+| 2026-12-22 | PyTorch build | `torch==2.14.1+cu130` from the PyTorch cu130 index: exact match for driver CUDA 13.0 (PyPI default 2.16.0 targets CUDA 13.2). | Smoke-test CUDA in P0.2 |
+| 2026-12-22 | llama.cpp | Approved pinned `v1.2.0` (`7b923e60af99…`), CPU-only build in `/mnt/d/tt_deps/llama.cpp`, plus `Qwen/Qwen2.5-0.5B-Instruct-GGUF` `q4_k_m` (491 MB). GPU-offload runtime cannot be tested (no nvcc). | P2.4 |
+| 2026-12-22 | HF model | Approved `Qwen/Qwen2.5-0.5B-Instruct` (ungated, Apache-2.0, ~988 MB bf16) for live trace + P4.3 benchmarks; CI/pytest stay on the offline synthetic tiny model. | P2.3 / P4.3 |
+| 2026-12-22 | Docker / remote CI | Docker is not installed and nothing is pushed: the Dockerfile and `ci.yml` are written and checked statically/locally only; the Docker build check and GitHub Actions run are recorded as not executed. | User can run them later |
+| 2026-12-22 | Line endings | Global `core.autocrlf=true` + DrvFS: added `.gitattributes` (`* text=auto eol=lf`) and ran `git add --renormalize .`; `PLAN.md`/`PROGRESS.md` stored as LF. | — |
