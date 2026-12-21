@@ -114,7 +114,8 @@ tensortrace_set_warnings(tensortrace_hook)
 # Consumer-side core shared by the TUI, the CLI and the tests.
 add_library(tensortrace_core STATIC
   src/core/ring_reader.cpp
-  src/core/exporters.cpp)
+  src/core/exporters.cpp
+  src/core/session_state.cpp)
 target_include_directories(tensortrace_core PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)

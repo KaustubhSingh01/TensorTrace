@@ -1,10 +1,14 @@
 // Session-state and export tests.
 //   P1.3: thread-safe names (L4), RFC 8259 JSON / JSONL with NaN/Inf -> null (M7), run
 //         manifest header (S3-7), RFC 4180 CSV, private export files (L5).
+//   P1.4: SessionState: deque stream with 64-bit ids (M10, L3), unlimited ordered topology
+//         (M10), exclusive-time flame (M3), rolling window vs cumulative stats (M2
+//         foundation), multi-head attention cache, tokens and clocks (L7), compare reset (L3).
 #include "tensortrace/c_api.h"
 #include "tensortrace/exporters.hpp"
 #include "tensortrace/protocol.hpp"
 #include "tensortrace/reader.hpp"
+#include "tensortrace/session_state.hpp"
 
 #include <fcntl.h>
 #include <ftw.h>
@@ -650,6 +654,480 @@ void test_private_files() {
     CHECK(remove_tree(base) && ::access(base.c_str(), F_OK) != 0, "test directories removed");
 }
 
+// =========================================================================================
+// P1.4: SessionState
+// =========================================================================================
+constexpr uint64_t kMs = 1000000ull;
+
+struct LayerSpec {
+    const char* name;
+    int32_t layer_index;
+    uint64_t token;
+    uint8_t phase = TTRC_PHASE_DECODE;
+    uint64_t inclusive_ns = 0;
+    uint64_t exclusive_ns = 0;
+    bool exclusive_valid = true;
+    uint32_t depth = 0;
+    float rms = 1.0f;
+    float abs_max = 1.0f;
+    float sparsity = 0.1f;
+    uint32_t anomaly_mask = 0;
+};
+
+class Feeder {
+public:
+    explicit Feeder(tt::SessionState& s, uint64_t epoch = 1, uint64_t first_id = 1) : s_(s), epoch_(epoch), id_(first_id) {}
+
+    tt::PacketPayload base(uint8_t type, uint64_t token, uint8_t phase) {
+        tt::PacketPayload p{};
+        p.packet_id = id_++;
+        p.producer_epoch = epoch_;
+        p.packet_type = type;
+        p.token_index = token;
+        p.phase = phase;
+        p.t_mono_ns = mono_ += 1000;
+        p.t_real_ns = 1766361600000000000ull + mono_;
+        p.layer_index = -1;
+        return p;
+    }
+    uint64_t layer(const LayerSpec& l) {
+        tt::PacketPayload p = base(TTRC_PKT_LAYER_STATS, l.token, l.phase);
+        std::snprintf(p.layer_name, sizeof p.layer_name, "%s", l.name);
+        p.layer_index = l.layer_index;
+        p.layer_kind = TTRC_KIND_MLP;
+        p.inclusive_ns = l.inclusive_ns;
+        p.exclusive_ns = l.exclusive_ns;
+        p.depth = l.depth;
+        p.stats_valid = TTRC_STATS_BASIC | (l.exclusive_valid ? TTRC_STATS_EXCLUSIVE_VALID : 0u);
+        p.rms = l.rms;
+        p.abs_max = l.abs_max;
+        p.mean = 0.5f;
+        p.max_val = l.abs_max;
+        p.min_val = -l.abs_max;
+        p.sparsity = l.sparsity;
+        p.anomaly_mask = l.anomaly_mask;
+        s_.ingest(p, arrival_ += kMs);
+        return p.packet_id;
+    }
+    void token(uint64_t token, uint8_t phase, uint64_t latency_ns, uint32_t n_tokens = 1) {
+        tt::PacketPayload p = base(TTRC_PKT_TOKEN_BOUNDARY, token, phase);
+        std::snprintf(p.layer_name, sizeof p.layer_name, "token");
+        p.inclusive_ns = latency_ns;
+        p.sample_count = n_tokens;
+        s_.ingest(p, arrival_ += kMs);
+    }
+    void attn(const char* name, uint64_t token, uint16_t head, uint16_t heads, uint32_t rows, uint32_t cols,
+              float base_value) {
+        tt::PacketPayload p = base(TTRC_PKT_ATTN_HEAD, token, rows == cols ? TTRC_PHASE_PREFILL : TTRC_PHASE_DECODE);
+        std::snprintf(p.layer_name, sizeof p.layer_name, "%s", name);
+        p.attn_head_idx = head;
+        p.attn_total_heads = heads;
+        p.attn_rows = uint8_t(rows);
+        p.attn_cols = uint8_t(cols);
+        p.aux_u64 = (uint64_t(rows) << 32) | (cols * 4u);
+        p.stats_valid = TTRC_STATS_ATTN_TILE | TTRC_STATS_ATTN_METRICS;
+        p.attn_entropy = 0.5f + float(head);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) p.data[tt::ttrc_attn_index(r, c)] = base_value + float(r * 100 + c);
+        }
+        s_.ingest(p, arrival_ += kMs);
+    }
+    void raw(tt::PacketPayload p) {
+        p.packet_id = id_++;
+        p.producer_epoch = epoch_;
+        s_.ingest(p, arrival_ += kMs);
+    }
+    uint64_t next_id() const { return id_; }
+
+private:
+    tt::SessionState& s_;
+    uint64_t epoch_;
+    uint64_t id_;
+    uint64_t mono_ = 1000000;
+    uint64_t arrival_ = 0;
+};
+
+std::vector<std::string> child_labels(const tt::SessionState& s, int32_t node) {
+    std::vector<std::string> out;
+    if (node < -1 || (node >= 0 && size_t(node) >= s.topology().size())) return {"<missing node>"};
+    const auto& list = node < 0 ? s.topology_roots() : s.topology()[size_t(node)].children;
+    for (int32_t c : list) out.push_back(s.topology()[size_t(c)].label);
+    return out;
+}
+
+int32_t node_of(const tt::SessionState& s, const std::string& full) {
+    for (size_t i = 0; i < s.topology().size(); ++i) {
+        if (s.topology()[i].full == full) return int32_t(i);
+    }
+    return -2;
+}
+
+void test_session_stream() {
+    std::printf("\n[SessionState: deque stream, 64-bit packet ids (M10, L3)]\n");
+    tt::SessionLimits lim;
+    lim.stream_capacity = 64;
+    tt::SessionState s(lim);
+    const uint64_t base_id = 5000000000ull; // > 2^32: the v1 int ids truncated these
+    Feeder f(s, 9, base_id);
+    for (int i = 0; i < 200; ++i) f.layer({"model.layers.0.mlp", 0, uint64_t(i), TTRC_PHASE_DECODE, 1000, 1000});
+    CHECK(s.stream().size() == 64 && s.stream().front().packet_id == base_id + 136 && s.stream().back().packet_id == base_id + 199,
+          "bounded deque keeps the newest 64 packets");
+    const tt::PacketPayload* last = s.find_packet(base_id + 199);
+    CHECK(last != nullptr && last->packet_id == base_id + 199 && s.find_packet(base_id + 100) == nullptr &&
+              s.find_packet(base_id + 136) != nullptr,
+          "find_packet: exact 64-bit lookup, evicted ids return null");
+    CHECK(s.packets_total() == 200 && s.packets_of_type(TTRC_PKT_LAYER_STATS) == 200 && s.packets_of_type(77) == 0 &&
+              s.epoch() == 9 && s.sessions_seen() == 1,
+          "counters and epoch");
+
+    tt::SessionLimits small;
+    small.stream_capacity = 3;
+    tt::SessionState u(small);
+    tt::PacketPayload q{};
+    q.producer_epoch = 4;
+    q.packet_type = TTRC_PKT_LAYER_STATS;
+    bool found_all = true;
+    for (uint64_t id : {10ull, 5ull, 20ull}) {
+        q.packet_id = id;
+        u.ingest(q, 0);
+    }
+    for (uint64_t id : {10ull, 5ull, 20ull}) found_all = found_all && u.find_packet(id) != nullptr && u.find_packet(id)->packet_id == id;
+    CHECK(found_all && u.find_packet(7) == nullptr, "out-of-order ids (replay/hostile): linear lookup still exact");
+    for (uint64_t id : {30ull, 40ull, 50ull}) {
+        q.packet_id = id;
+        u.ingest(q, 0);
+    }
+    CHECK(u.find_packet(5) == nullptr && u.find_packet(40) != nullptr && u.find_packet(50)->packet_id == 50,
+          "after the inversion is evicted, lookups stay exact");
+}
+
+void test_session_topology() {
+    std::printf("\n[SessionState: unlimited topology ordered by layer index (M10)]\n");
+    tt::SessionState s;
+    Feeder f(s);
+    char name[96];
+    f.layer({"model.embed_tokens", -1, 0, TTRC_PHASE_PREFILL, 10, 10});
+    for (int i = 0; i < 40; ++i) { // forward hooks fire post-order: children first
+        std::snprintf(name, sizeof name, "model.layers.%d.self_attn", i);
+        f.layer({name, i, 0, TTRC_PHASE_PREFILL, 10, 10, true, 1});
+        std::snprintf(name, sizeof name, "model.layers.%d.mlp", i);
+        f.layer({name, i, 0, TTRC_PHASE_PREFILL, 10, 10, true, 1});
+        std::snprintf(name, sizeof name, "model.layers.%d", i);
+        f.layer({name, i, 0, TTRC_PHASE_PREFILL, 25, 5});
+    }
+    f.layer({"model.norm", -1, 0, TTRC_PHASE_PREFILL, 3, 3});
+    f.layer({"lm_head", -1, 0, TTRC_PHASE_PREFILL, 7, 7});
+    for (int i = 0; i < 600; ++i) {
+        std::snprintf(name, sizeof name, "extra.k%d", i);
+        f.layer({name, -1, 0, TTRC_PHASE_PREFILL, 1, 1});
+    }
+    CHECK(s.topology().size() == 726 && s.layers().size() == 723 && s.dropped_layer_names() == 0,
+          "726 nodes / 723 traced layers: no 512 cap");
+    CHECK(child_labels(s, -1) == std::vector<std::string>({"model", "lm_head", "extra"}), "roots in execution order");
+    CHECK(child_labels(s, node_of(s, "model")) == std::vector<std::string>({"embed_tokens", "layers", "norm"}),
+          "embedding first, norm after the last layer");
+    const std::vector<std::string> layer_labels = child_labels(s, node_of(s, "model.layers"));
+    CHECK(layer_labels.size() == 40 && layer_labels[2] == "2" && layer_labels[10] == "10" && layer_labels[39] == "39",
+          "layers 0..39 in numeric order");
+    CHECK(child_labels(s, node_of(s, "model.layers.7")) == std::vector<std::string>({"self_attn", "mlp"}),
+          "siblings in first-seen order");
+    const tt::TopologyNode& blk = s.topology()[size_t(node_of(s, "model.layers.7"))];
+    CHECK(blk.layer >= 0 && s.layers()[size_t(blk.layer)].name == "model.layers.7" && blk.depth == 2 && blk.label == "7",
+          "a block is both a traced layer and an inner node");
+
+    tt::SessionState o;
+    Feeder g(o);
+    g.layer({"model.layers.10.mlp", 10, 0});
+    g.layer({"model.layers.2.mlp", 2, 0});
+    g.layer({"model.layers.1.mlp", 1, 0});
+    g.layer({"attn_norm-1", 1, 0});
+    g.layer({"attn_norm-0", 0, 0});
+    CHECK(child_labels(o, node_of(o, "model.layers")) == std::vector<std::string>({"1", "2", "10"}),
+          "late arrivals still sorted by layer index (1, 2, 10 - not 1, 10, 2)");
+    CHECK(child_labels(o, -1) == std::vector<std::string>({"attn_norm-0", "attn_norm-1", "model"}),
+          "flat ggml-style names sorted by their -N layer index");
+
+    const size_t all = s.visible_nodes().size();
+    s.set_expanded(node_of(s, "model.layers"), false);
+    const size_t collapsed = s.visible_nodes().size();
+    s.set_all_expanded(true);
+    CHECK(all == 726 && collapsed == 726 - 120 && s.visible_nodes().size() == 726, "collapse hides the 120 layer nodes");
+    CHECK(s.visible_nodes()[0] == node_of(s, "model") && s.visible_nodes()[1] == node_of(s, "model.embed_tokens"),
+          "visible list is depth-first");
+
+    tt::SessionLimits lim;
+    lim.topology_nodes = 10;
+    tt::SessionState guard(lim);
+    Feeder h(guard);
+    for (int i = 0; i < 20; ++i) {
+        std::snprintf(name, sizeof name, "n%d", i);
+        h.layer({name, -1, 0});
+    }
+    CHECK(guard.topology().size() == 10 && guard.layers().size() == 10 && guard.dropped_layer_names() == 10 &&
+              guard.packets_total() == 20,
+          "memory guard: names beyond the node budget are counted, never silently lost");
+}
+
+void test_session_flame() {
+    std::printf("\n[SessionState: exclusive-time flame, no double counting (M3)]\n");
+    tt::SessionState s;
+    Feeder f(s);
+    f.layer({"model.layers.0.self_attn", 0, 0, TTRC_PHASE_PREFILL, 35, 35, true, 1});
+    f.layer({"model.layers.0.mlp", 0, 0, TTRC_PHASE_PREFILL, 25, 25, true, 1});
+    f.layer({"model.layers.0", 0, 0, TTRC_PHASE_PREFILL, 100, 40, true, 0});
+    f.token(0, TTRC_PHASE_PREFILL, 120, 7);
+    const std::vector<tt::FlameEntry> fl = s.flame(tt::FlameScope::Session);
+    uint64_t incl = 0;
+    for (const auto& e : fl) incl += e.inclusive_ns;
+    CHECK(s.flame_total_ns(tt::FlameScope::Session) == 100 && incl == 160,
+          "flame total 100 ns = root inclusive (sum of inclusive would double-count: 160)");
+    CHECK(fl.size() == 3 && fl[0].flame_ns == 40 && fl[1].flame_ns == 35 && fl[2].flame_ns == 25 &&
+              std::fabs(fl[0].share - 0.40) < 1e-9 && std::fabs(fl[2].share - 0.25) < 1e-9 &&
+              s.layers()[size_t(fl[0].layer)].name == "model.layers.0",
+          "entries sorted by exclusive time with shares");
+    CHECK(s.tokens().size() == 1 && s.tokens()[0].flame_ns == 100 && s.tokens()[0].latency_ns == 120 &&
+              s.tokens()[0].n_tokens == 7,
+          "token record: latency 120 ns, traced exclusive time 100 ns");
+
+    tt::SessionState t;
+    Feeder g(t);
+    g.layer({"root", -1, 0, TTRC_PHASE_DECODE, 50, 0, false, 0});
+    g.layer({"root.child", -1, 0, TTRC_PHASE_DECODE, 20, 0, false, 1});
+    CHECK(t.flame_total_ns(tt::FlameScope::Session) == 50 && t.find_layer("root.child")->untimed_nested == 1 &&
+              t.find_layer("root.child")->total_flame_ns == 0,
+          "without exclusive times only root frames count; nested ones are flagged");
+
+    tt::SessionLimits lim;
+    lim.window_tokens = 4;
+    tt::SessionState w(lim);
+    Feeder h(w);
+    h.layer({"blk", 0, 0, TTRC_PHASE_PREFILL, 1000, 1000});
+    h.token(0, TTRC_PHASE_PREFILL, 1000, 16);
+    for (uint64_t tok = 1; tok <= 20; ++tok) {
+        h.layer({"blk", 0, tok, TTRC_PHASE_DECODE, tok * 10, tok * 10});
+        h.token(tok, TTRC_PHASE_DECODE, tok * 10);
+    }
+    CHECK(w.latest_token() == 20 && w.flame_total_ns(tt::FlameScope::LastToken) == 200 &&
+              w.flame_total_ns(tt::FlameScope::Window) == 170 + 180 + 190 + 200 &&
+              w.flame_total_ns(tt::FlameScope::Session) == 1000 + 2100,
+          "scopes: last token 200, window (tokens 17..20) 740, session 3100");
+}
+
+void test_session_window() {
+    std::printf("\n[SessionState: rolling per-token window vs cumulative stats (M2 foundation)]\n");
+    tt::SessionLimits lim;
+    lim.window_tokens = 8;
+    tt::SessionState s(lim);
+    Feeder f(s);
+    f.layer({"model.layers.5.mlp", 5, 0, TTRC_PHASE_PREFILL, 900, 900, true, 0, 9.0f, 50.0f});
+    for (uint64_t tok = 1; tok <= 40; ++tok) {
+        const bool late = tok > 32;
+        f.layer({"model.layers.5.mlp", 5, tok, TTRC_PHASE_DECODE, late ? 200u : 100u, late ? 200u : 100u, true, 0,
+                 late ? 2.0f : 1.0f, late ? 5.0f : 1.0f, late ? 0.3f : 0.1f});
+    }
+    const tt::LayerSummary* l = s.find_layer("model.layers.5.mlp");
+    const tt::LayerDrift d = s.layer_drift(*l);
+    CHECK(d.valid && d.current.tokens == 8 && d.previous.tokens == 8 && d.current.first_token == 33 &&
+              d.current.last_token == 40 && d.previous.first_token == 25 && d.previous.last_token == 32,
+          "windows: [33..40] vs [25..32] of the decode phase");
+    CHECK(std::fabs(d.abs_max_delta - 4.0) < 1e-9 && std::fabs(d.rms_delta - 1.0) < 1e-6 &&
+              std::fabs(d.sparsity_delta - 0.2) < 1e-6 && std::fabs(d.latency_ratio - 2.0) < 1e-9,
+          "real MaxAct delta 4.0, rms +1.0, sparsity +0.2, latency x2");
+    CHECK(l->cum_abs_max.n == 41 && std::fabs(l->cum_abs_max.mean - (50.0 + 32.0 + 40.0) / 41.0) < 1e-9 &&
+              l->cum_abs_max.max == 50.0,
+          "cumulative stats are kept separately (mean 2.98 includes the prefill outlier)");
+    CHECK(l->recent.size() <= 2 * 8 + 1 && l->recent.back().token_index == 40, "rolling samples bounded to 2W+1");
+
+    // A module called twice in one token (tied weights) is one sample.
+    tt::SessionState t;
+    Feeder g(t);
+    g.layer({"shared.proj", -1, 3, TTRC_PHASE_DECODE, 30, 30, true, 0, 1.0f, 2.0f, 0.2f});
+    g.layer({"shared.proj", -1, 3, TTRC_PHASE_DECODE, 50, 50, true, 0, 3.0f, 7.0f, 0.4f});
+    const tt::MetricSample* ms = t.last_sample(*t.find_layer("shared.proj"));
+    CHECK(ms != nullptr && t.find_layer("shared.proj")->recent.size() == 1 && ms->calls == 2 && ms->inclusive_ns == 80 &&
+              ms->flame_ns == 80 && std::fabs(ms->rms - 2.0f) < 1e-6f && ms->abs_max == 7.0f &&
+              std::fabs(ms->sparsity - 0.3f) < 1e-6f,
+          "two calls in one token: times summed, rms/sparsity averaged, max kept");
+    g.layer({"shared.proj", -1, 3, TTRC_PHASE_DECODE, 5, 5, true, 0, 1.0f, std::numeric_limits<float>::quiet_NaN()});
+    g.layer({"shared.proj", -1, 3, TTRC_PHASE_DECODE, 5, 5, true, 0, 1.0f, 9.0f});
+    CHECK(std::isnan(t.last_sample(*t.find_layer("shared.proj"))->abs_max) &&
+              t.find_layer("shared.proj")->cum_abs_max.nonfinite == 1,
+          "a NaN stays visible in the token sample and is counted, not averaged, cumulatively");
+}
+
+void test_session_attention() {
+    std::printf("\n[SessionState: multi-head attention cache (layer, token, head)]\n");
+    tt::SessionLimits lim;
+    lim.attention_tiles = 6;
+    tt::SessionState s(lim);
+    Feeder f(s);
+    const char* L = "model.layers.3.self_attn";
+    for (uint16_t h = 0; h < 4; ++h) f.attn(L, 7, h, 14, 32, 32, 0.0f); // prefill: causal 32x32
+    for (uint16_t h = 0; h < 4; ++h) f.attn(L, 8, h, 14, 1, 32, 0.5f);  // decode: 1x32
+    CHECK(s.attention_cache_size() == 6 && s.attention(L, 7, 0) == nullptr && s.attention(L, 7, 1) == nullptr &&
+              s.attention(L, 7, 2) != nullptr,
+          "oldest tiles evicted at the cache limit");
+    CHECK(s.attention_heads(L, 8) == std::vector<uint16_t>({0, 1, 2, 3}) &&
+              s.attention_tokens(L) == std::vector<uint64_t>({7, 8}) && s.attention_layers() == std::vector<std::string>({L}),
+          "heads of (layer, token) listed for n/p head switching");
+    const tt::AttnTile* t = s.attention(L, 8, 2);
+    CHECK(t != nullptr && t->rows == 1 && t->cols == 32 && t->data.size() == 32 && t->at(0, 5) == 5.5f &&
+              t->heads == 14 && t->k_len == 128 && t->q_len == 1 && t->metrics_valid && t->entropy == 2.5f &&
+              t->phase == TTRC_PHASE_DECODE,
+          "1x32 decode tile stored compactly with its metrics");
+    const tt::AttnTile* p = s.attention(L, 7, 3);
+    CHECK(p != nullptr && p->rows == 32 && p->data.size() == 1024 && p->at(31, 31) == 3131.0f && p->at(40, 0) == 0.0f,
+          "32x32 prefill tile intact, out-of-range reads return 0");
+    CHECK(s.latest_attention().has_value() && s.latest_attention()->token_index == 8 && s.latest_attention()->head == 3,
+          "latest tile tracked for the default view");
+    CHECK(s.find_layer(L) != nullptr && s.find_layer(L)->attn_packets == 8 && s.find_layer(L)->attn_heads == 14 &&
+              s.find_layer(L)->packets == 0 && s.flame_total_ns(tt::FlameScope::Session) == 0,
+          "AttnHead packets never enter timing or flame totals");
+    for (int i = 0; i < 1000; ++i) f.attn(L, 9, 0, 14, 1, 32, float(i));
+    CHECK(s.attention_cache_size() == 6 && s.attention(L, 9, 0) != nullptr && s.attention(L, 9, 0)->at(0, 0) == 999.0f,
+          "re-published key overwritten in place; eviction order stays bounded");
+}
+
+void test_session_tokens_and_clock() {
+    std::printf("\n[SessionState: tokens, wall clock vs monotonic (L7), rate]\n");
+    ::setenv("TZ", "UTC", 1);
+    ::tzset();
+    CHECK(tt::format_wall_clock(1766361600123000000ull) == "00:00:00.123" && tt::format_wall_clock(1766365261999999999ull) ==
+                                                                                  "01:01:01.999" &&
+              tt::format_wall_clock(0) == "--:--:--.---",
+          "HH:MM:SS.mmm from CLOCK_REALTIME");
+    CHECK(tt::format_duration_ns(850) == "850 ns" && tt::format_duration_ns(12345) == "12.3 us" &&
+              tt::format_duration_ns(4560000) == "4.56 ms" && tt::format_duration_ns(1230000000) == "1.23 s",
+          "duration formatting");
+    tt::SessionState s;
+    Feeder f(s);
+    tt::PacketPayload a = f.base(TTRC_PKT_LAYER_STATS, 0, TTRC_PHASE_DECODE);
+    a.t_mono_ns = 1000;
+    a.t_real_ns = 1766361600000000000ull;
+    std::snprintf(a.layer_name, sizeof a.layer_name, "x");
+    tt::PacketPayload b = a;
+    b.t_mono_ns = 5000;
+    b.t_real_ns = 1766361500000000000ull; // wall clock stepped back 100 s (NTP)
+    f.raw(a);
+    f.raw(b);
+    CHECK(s.session_elapsed_ns() == 4000, "elapsed time from CLOCK_MONOTONIC, immune to wall-clock steps");
+    tt::SessionState r;
+    tt::PacketPayload q{};
+    q.producer_epoch = 1;
+    q.packet_type = TTRC_PKT_LAYER_STATS;
+    for (uint64_t i = 0; i < 30; ++i) {
+        q.packet_id = i + 1;
+        r.ingest(q, 10000000000ull + i * 10 * kMs);
+    }
+    CHECK(r.rate_hz(10000000000ull + 300 * kMs) == 30.0 && r.rate_hz(10000000000ull + 2500 * kMs) == 0.0,
+          "rate meter: packets over the last second");
+    CHECK(!s.has_tokens() && s.latest_token() == 0, "no TokenBoundary yet");
+    f.token(4, TTRC_PHASE_DECODE, 3 * kMs);
+    CHECK(s.has_tokens() && s.latest_token() == 4 && s.tokens().back().t_real_ns != 0 && s.tokens().back().latency_ns == 3 * kMs,
+          "TokenBoundary history");
+}
+
+void test_session_compare_and_reset() {
+    std::printf("\n[SessionState: compare selection and session changes (L3)]\n");
+    tt::CompareState c;
+    c.toggle();
+    CHECK(c.picking() && !c.active() && !c.a(), "toggle starts picking");
+    c.pick(5000000001ull);
+    c.toggle(); // leave before picking B
+    CHECK(!c.picking() && !c.active() && !c.a() && !c.b(), "leaving clears A (v1 kept a stale cmp_a)");
+    c.toggle();
+    CHECK(c.picking() && !c.a(), "re-entering starts clean");
+    c.pick(5000000001ull);
+    c.pick(5000000001ull);
+    CHECK(c.picking() && !c.b(), "B must differ from A");
+    c.pick(7000000002ull);
+    CHECK(c.active() && !c.picking() && *c.a() == 5000000001ull && *c.b() == 7000000002ull, "A/B keep full 64-bit ids");
+    c.pick(9);
+    CHECK(*c.b() == 7000000002ull, "picks are ignored once both are set");
+    c.toggle();
+    CHECK(!c.active() && !c.a() && !c.b(), "toggle off clears both");
+    c.begin();
+    c.pick(1);
+    c.cancel();
+    CHECK(!c.picking() && !c.active() && !c.a(), "Esc cancels and clears");
+
+    tt::SessionState s;
+    Feeder f(s, 1);
+    const uint64_t old_id = f.layer({"model.layers.0.mlp", 0, 0});
+    f.layer({"model.layers.0.mlp", 0, 1, TTRC_PHASE_DECODE, 0, 0, true, 0, 1.0f, 1.0f, 0.1f, TTRC_ANOM_NAN});
+    s.compare().begin();
+    s.compare().pick(old_id);
+    Feeder g(s, 2); // the producer restarted: new epoch, ids restart at 1
+    g.layer({"other.layer", -1, 0});
+    CHECK(s.sessions_seen() == 2 && s.epoch() == 2 && s.stream().size() == 1 && s.layers().size() == 1 &&
+              s.find_layer("model.layers.0.mlp") == nullptr && !s.compare().a() && !s.compare().picking() &&
+              s.anomalies().empty() && s.packets_total() == 1,
+          "new epoch: fresh session, stale selection and history dropped");
+    s.reset();
+    CHECK(!s.has_epoch() && s.sessions_seen() == 0 && s.stream().empty() && s.topology().empty(), "reset() forgets everything");
+}
+
+void test_session_meta_and_anomalies() {
+    std::printf("\n[SessionState: run metadata and anomaly log]\n");
+    tt::SessionLimits lim;
+    lim.anomaly_capacity = 3;
+    tt::SessionState s(lim);
+    Feeder f(s);
+    tt::PacketPayload m = f.base(TTRC_PKT_SESSION_META, 0, TTRC_PHASE_UNKNOWN);
+    std::snprintf(m.layer_name, sizeof m.layer_name, "Qwen/Qwen2.5-0.5B-Instruct");
+    std::snprintf(m.extra_tag, sizeof m.extra_tag, "bf16");
+    m.layer_index = 24;
+    m.device_kind = TTRC_DEV_CUDA;
+    const char man[] = "{\"backend\":\"pytorch\",\"timing_source\":\"cuda_events\"}";
+    std::memcpy(m.data, man, sizeof man - 1);
+    m.data_count = uint16_t(sizeof man - 1);
+    s.ingest(m, 1);
+    CHECK(s.has_meta() && s.manifest().model_id == "Qwen/Qwen2.5-0.5B-Instruct" && s.manifest().n_layers == 24 &&
+              s.manifest().timing_source == "cuda_events" && s.manifest().device == "cuda:0",
+          "SessionMeta merged into the run manifest");
+    for (int i = 0; i < 5; ++i) {
+        f.layer({"model.layers.1.mlp", 1, uint64_t(i), TTRC_PHASE_DECODE, 10, 10, true, 0, 1.0f, 1.0f, 0.1f,
+                 i % 2 == 0 ? TTRC_ANOM_NAN : TTRC_ANOM_ABSMAX_Z});
+    }
+    f.layer({"model.layers.1.mlp", 1, 9, TTRC_PHASE_DECODE, 10, 10});
+    CHECK(s.anomaly_total() == 5 && s.anomalies().size() == 3 && s.anomalies().front().token_index == 2 &&
+              s.anomalies().back().mask == TTRC_ANOM_NAN && s.anomalies().back().layer == "model.layers.1.mlp",
+          "anomaly log bounded, newest kept, total counted");
+    const tt::LayerSummary* l = s.find_layer("model.layers.1.mlp");
+    CHECK(l->anomaly_packets == 5 && l->anomaly_mask_any == (TTRC_ANOM_NAN | TTRC_ANOM_ABSMAX_Z), "per-layer anomaly summary");
+}
+
+void test_session_fuzz() {
+    std::printf("\n[SessionState: hostile packet fuzz]\n");
+    tt::SessionLimits lim;
+    lim.stream_capacity = 128;
+    lim.topology_nodes = 512;
+    lim.attention_tiles = 64;
+    tt::SessionState s(lim);
+    std::mt19937_64 rng(7);
+    bool ok = true;
+    for (int i = 0; i < 6000; ++i) {
+        tt::PacketPayload h;
+        auto* w = reinterpret_cast<unsigned char*>(&h);
+        for (size_t k = 0; k < sizeof h; ++k) w[k] = static_cast<unsigned char>(rng());
+        h.producer_epoch = 1 + rng() % 2 * (i > 3000 ? 1 : 0);
+        h.packet_type = uint8_t(rng() % 6);
+        if (i % 4 != 0) {
+            h.layer_name[rng() % 12] = '\0'; // mostly short names so they repeat
+            for (size_t k = 0; k < 12; ++k) {
+                if (h.layer_name[k] != '\0') h.layer_name[k] = "ab.c."[rng() % 5];
+            }
+        }
+        if (i % 2 == 0) tt::sanitize_packet(h);
+        s.ingest(h, uint64_t(i) * kMs);
+        if (s.stream().size() > 128 || s.topology().size() > 512 || s.attention_cache_size() > 64) ok = false;
+    }
+    double share = 0;
+    for (const auto& e : s.flame(tt::FlameScope::Session)) share += e.share;
+    CHECK(ok && s.visible_nodes().size() <= s.topology().size() && share <= 1.0 + 1e-9,
+          "6000 random packets: bounds hold, no crash (ASan/UBSan)");
+}
+
 } // namespace
 
 int main() {
@@ -661,6 +1139,15 @@ int main() {
     test_manifest();
     test_csv();
     test_private_files();
+    test_session_stream();
+    test_session_topology();
+    test_session_flame();
+    test_session_window();
+    test_session_attention();
+    test_session_tokens_and_clock();
+    test_session_compare_and_reset();
+    test_session_meta_and_anomalies();
+    test_session_fuzz();
     std::printf("\n=== %d passed  %d failed ===\n\n", pass, fail);
     return fail == 0 ? 0 : 1;
 }
