@@ -143,9 +143,8 @@ void llm_hook_layer_end(const char* name,
     else if (std::isinf(mx)   || std::isinf(mn))   anomaly = AnomalyFlag::InfDetected;
     else if (mx > 6.0f)                             anomaly = AnomalyFlag::OutlierMax;
     else if (mn < -6.0f)                            anomaly = AnomalyFlag::OutlierMin;
-    if (anomaly == AnomalyFlag::None && !is_cuda &&
-        kind != LayerKind::Unknown && kind != LayerKind::Embedding)
-        anomaly = AnomalyFlag::OOMFallback;
+    // H4: running on the CPU is not evidence of an OOM fallback, so OOMFallback is never
+    // inferred from the device. Producers must flag it explicitly (protocol v2 opt-in bit).
 
     publish(name, kind, shape, ndim, (uint8_t)dtype_code,
             dev, (uint8_t)device_idx,

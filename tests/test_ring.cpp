@@ -97,10 +97,21 @@ int main() {
     usleep(20000);
     ring = open_ring();
     uint64_t wh3 = ring->write_head.load();
-    bool found_oom = false;
-    for (uint64_t i=0; i<wh3; i++)
-        if (ring->slots[i%RING_CAPACITY].anomaly == AnomalyFlag::OOMFallback) { found_oom=true; break; }
-    CHECK(found_oom, "OOMFallback flagged for CPU LayerNorm");
+    // H4: the v1 assertion here required a normal CPU LayerNorm to be flagged OOMFallback,
+    // i.e. it asserted the bug. A healthy CPU layer must carry no anomaly, and nothing in
+    // this run may be flagged OOMFallback because no producer opted into that flag.
+    bool norm_seen = false, norm_clean = true, any_oom = false;
+    for (uint64_t i=0; i<wh3; i++) {
+        const LayerPacket& pp = ring->slots[i%RING_CAPACITY];
+        if (pp.anomaly == AnomalyFlag::OOMFallback) any_oom = true;
+        if (strcmp(pp.layer_name, "layers.2.norm") == 0) {
+            norm_seen = true;
+            if (pp.anomaly != AnomalyFlag::None) norm_clean = false;
+        }
+    }
+    CHECK(norm_seen, "CPU LayerNorm packet published");
+    CHECK(norm_clean, "normal CPU LayerNorm carries AnomalyFlag::None");
+    CHECK(!any_oom, "OOMFallback never inferred from the CPU device");
 
     for (size_t i=0; i<RING_CAPACITY+10; i++) {
         char name[64]; snprintf(name, sizeof(name), "layers.%zu.mlp", i);
