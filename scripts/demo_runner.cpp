@@ -44,9 +44,14 @@ static void emit_layer(const char* name,
     if (n > 16384) n = 16384;
     std::vector<float> data(n);
     float rng = mx - mn;
+    // Warp the ramp t^p so the sample mean lands on the requested `mean`:
+    // mean(mn + rng * t^p) over t in [0,1] = mn + rng / (p + 1).
+    float p = 1.f;
+    if (rng > 0.f && mean > mn && mean < mx) p = rng / (mean - mn) - 1.f;
+    p = std::min(10.f, std::max(0.1f, p));
     for (size_t i=0; i<n; i++) {
         float t = (float)i/(float)(n>1?n-1:1);
-        data[i] = mn + t*rng + ((float)(rand()%200-100)/100.f)*0.03f*rng;
+        data[i] = mn + powf(t, p)*rng + ((float)(rand()%200-100)/100.f)*0.03f*rng;
     }
     usleep((useconds_t)usec);
     const float* ap = nullptr; int ar=0, ac=0;

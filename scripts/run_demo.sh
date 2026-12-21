@@ -1,22 +1,18 @@
 #!/usr/bin/env bash
-set -e
+# Start the demo producer (fake transformer) and the live TUI from one preset's build tree.
+set -euo pipefail
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD="$ROOT/build"
-LIB="$BUILD/lib"
+PRESET="${TENSORTRACE_PRESET:-release}"
+BIN="$ROOT/build/$PRESET/bin"
 
-[ -f "$BUILD/bin/tensortrace" ] || { echo "run ./scripts/build.sh first"; exit 1; }
+for exe in tensortrace tensortrace_demo; do
+    [ -x "$BIN/$exe" ] || { echo "missing $BIN/$exe — run ./scripts/build.sh --preset $PRESET first" >&2; exit 1; }
+done
 
-rm -f /dev/shm/tensortrace
-
-echo "[TensorTrace] compiling demo runner..."
-g++ -std=c++17 -O2 -I"$ROOT/include" \
-    "$ROOT/scripts/demo_runner.cpp" \
-    -L"$LIB" -ltensortrace_hook -Wl,-rpath,"$LIB" \
-    -o /tmp/tensortrace_demo
-
-echo "[TensorTrace] starting fake model..."
-/tmp/tensortrace_demo &
+echo "[TensorTrace] starting demo producer..."
+"$BIN/tensortrace_demo" &
 DEMO_PID=$!
-trap "kill $DEMO_PID 2>/dev/null; rm -f /dev/shm/tensortrace /tmp/tensortrace_demo" EXIT
+trap 'kill "$DEMO_PID" 2>/dev/null || true; wait "$DEMO_PID" 2>/dev/null || true' EXIT
 sleep 0.4
-"$BUILD/bin/tensortrace"
+"$BIN/tensortrace"

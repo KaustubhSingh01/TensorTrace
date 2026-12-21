@@ -25,7 +25,7 @@
 
 ### Phase 0 — Environment Audit, Build Fixes & CI Guardrails (`tt-phase0`)
 - [x] **P0.0** Environment snapshot, clean `git status`, create branch `feat/v2-production-upgrade`
-- [ ] **P0.1** Fix `scripts/build.sh:20` quote (`L1`), CMake `if(LLAMA_LIB)` / remove unguarded `GGML_USE_CUDA` (`M8`), pin FTXUI commit SHA (`S3-9`), add `CMakePresets.json` & CTest (`S3-10`)
+- [x] **P0.1** Fix `scripts/build.sh:20` quote (`L1`), CMake `if(LLAMA_LIB)` / remove unguarded `GGML_USE_CUDA` (`M8`), pin FTXUI commit SHA (`S3-9`), add `CMakePresets.json` & CTest (`S3-10`)
 - [ ] **P0.2** Create `pyproject.toml` with extras `[torch]`, `[parquet]`, `[dev]` (`S3-8`)
 - [ ] **P0.3** Remove `!is_cuda` → `OOMFallback` heuristic & fix `test_ring.cpp:103` (`H4`)
 - [ ] **P0.4** Add `.github/workflows/ci.yml` + minimal CPU `Dockerfile` (`S3-10`)
@@ -89,10 +89,10 @@
 | M5 | [ ] | P2.1 | |
 | M6 | [ ] | P1.5 | |
 | M7 | [ ] | P1.3 | |
-| M8 | [ ] | P0.1, P2.4 | |
+| M8 | [~] | P0.1, P2.4 | P0.1 part done: `CMakeLists.txt:128` uses `if(LLAMA_INC AND LLAMA_LIB)` and fails with `FATAL_ERROR` when `TENSORTRACE_WITH_LLAMA=ON` finds nothing (verified: `cmake -DTENSORTRACE_WITH_LLAMA=ON -DLLAMA_CPP_DIR=/nonexistent` → exit 1 with a clear message); the unguarded global `GGML_USE_CUDA`/`WITH_CUDA` option is removed. `ggml_bridge.h` + `install()` remain for P2.4/P4.2. |
 | M9 | [ ] | P1.1 | |
 | M10 | [ ] | P1.2, P1.4 | |
-| L1 | [ ] | P0.1 | |
+| L1 | [x] | P0.1 | `scripts/build.sh` rewritten as a quoted, `set -euo pipefail` preset wrapper (unterminated quote gone); `bash -n scripts/*.sh` → OK; `./scripts/build.sh --preset release` → exit 0, unknown option → exit 2. Commit: P0.1 row below. |
 | L2 | [ ] | P1.6, P2.2 | |
 | L3 | [ ] | P1.4, P1.6 | |
 | L4 | [ ] | P1.3 | |
@@ -107,8 +107,8 @@
 | S3-6 | [ ] | P4.3 | |
 | S3-7 | [ ] | P1.3, P3.2 | |
 | S3-8 | [ ] | P0.2 | |
-| S3-9 | [ ] | P0.1 | |
-| S3-10 | [ ] | P0.4, P4.4 | |
+| S3-9 | [x] | P0.1 | FTXUI pinned to commit `cdf28903a7781f97ba94d30b79c3a4b0c97ccce7` (tag v5.0.0, resolved from local cache + `git ls-remote`) at `CMakeLists.txt:59,88` with `GIT_SHALLOW FALSE`; an optional pre-fetched checkout is verified against the SHA (`git rev-parse HEAD`) or configure aborts. Commit: P0.1 row below. |
+| S3-10 | [~] | P0.4, P4.4 | P0.1 part: `CMakePresets.json` (`debug`, `release`, `asan-ubsan`, `tsan`; configure/build/test presets), `cmake_minimum_required(VERSION 3.20)`, `enable_testing()` + `add_test(test_ring)` (`CMakeLists.txt:1,145,152`); `ctest --preset release` → 1/1 passed. CI + Dockerfile pending P0.4. |
 
 ---
 
@@ -126,7 +126,8 @@
 
 | Timestamp (UTC) | Task / Gate | Commit SHA | Commands Run | Result Summary |
 |---|---|---|---|---|
-| 2026-12-21 22:04 | P0.0 | (this commit) | `git status --short --branch`; `git log -n 10 --oneline`; WSL: `uname -a`, `g++ --version`, `cmake --version`, `python3 --version`, module probes, `df -h /dev/shm / /mnt/d`, `nvidia-smi`, llama.cpp search; `git switch -c feat/v2-production-upgrade`; added `.gitattributes`; `git add --renormalize .` | Base `0742ec3` clean except the expected untracked `PLAN.md`/`PROGRESS.md`. Snapshot recorded above. Branch created. `.gitattributes` (`eol=lf`) added and the index renormalized; `.gitignore` extended (venv, caches, traces, weights, `CMakeUserPresets.json`). |
+| 2026-12-21 22:04 | P0.0 | `e845cad` | `git status --short --branch`; `git log -n 10 --oneline`; WSL: `uname -a`, `g++ --version`, `cmake --version`, `python3 --version`, module probes, `df -h /dev/shm / /mnt/d`, `nvidia-smi`, llama.cpp search; `git switch -c feat/v2-production-upgrade`; added `.gitattributes`; `git add --renormalize .` | Base `0742ec3` clean except the expected untracked `PLAN.md`/`PROGRESS.md`. Snapshot recorded above. Branch created. `.gitattributes` (`eol=lf`) added and the index renormalized; `.gitignore` extended (venv, caches, traces, weights, `CMakeUserPresets.json`). |
+| 2026-12-21 22:40 | P0.1 | (this commit) | pinned FTXUI checkout: `git fetch --depth 1 origin cdf28903…` into `/mnt/d/tt_cache/fc/ftxui-src`; `cmake --preset release`; `cmake --build --preset release -j 16`; `ctest --preset release`; `bash -n scripts/*.sh`; `./scripts/build.sh --preset release`; `./scripts/build.sh --bogus`; `cmake -S . -B $TMPDIR/llama-check -DTENSORTRACE_WITH_LLAMA=ON -DLLAMA_CPP_DIR=/nonexistent`; `git update-index --chmod=+x scripts/*.sh` | Configure used the pre-fetched pinned FTXUI (SHA verified). First build with `-Wall -Wextra -Wpedantic -Werror` failed on a real v1 defect: `demo_runner.cpp:38` ignored its `mean` argument → fixed by warping the generated ramp so the sample mean honours it (no warning suppressed). Rebuild: all 7 targets built, 0 warnings. `ctest`: 1/1 passed (`test_ring` 15 passed 0 failed). `bash -n` OK ×3. `build.sh` exit 0; unknown option exit 2. llama misconfig → `CMake Error … not found under LLAMA_CPP_DIR='/nonexistent'`, exit 1. FTXUI includes are `-isystem`. `run_demo.sh` now uses the `tensortrace_demo` CMake target instead of compiling into `/tmp`. Scripts are mode 100755 in the index. |
 
 ---
 
@@ -139,4 +140,5 @@
 | 2026-12-22 | llama.cpp | Approved pinned `v1.2.0` (`7b923e60af99…`), CPU-only build in `/mnt/d/tt_deps/llama.cpp`, plus `Qwen/Qwen2.5-0.5B-Instruct-GGUF` `q4_k_m` (491 MB). GPU-offload runtime cannot be tested (no nvcc). | P2.4 |
 | 2026-12-22 | HF model | Approved `Qwen/Qwen2.5-0.5B-Instruct` (ungated, Apache-2.0, ~988 MB bf16) for live trace + P4.3 benchmarks; CI/pytest stay on the offline synthetic tiny model. | P2.3 / P4.3 |
 | 2026-12-22 | Docker / remote CI | Docker is not installed and nothing is pushed: the Dockerfile and `ci.yml` are written and checked statically/locally only; the Docker build check and GitHub Actions run are recorded as not executed. | User can run them later |
+| 2026-12-22 | FetchContent sharing (user tweak 2) | A literally shared `FETCHCONTENT_BASE_DIR` would also share `ftxui-build/` between presets, so Release/ASan/TSan objects would clobber each other. Instead, one pinned checkout at `/mnt/d/tt_cache/fc/ftxui-src` (exported as `TENSORTRACE_FTXUI_SOURCE_DIR` by `env.sh`) feeds `FETCHCONTENT_SOURCE_DIR_FTXUI` after a SHA check. FTXUI is downloaded once, and each preset keeps its own binary dir. Without the variable (CI), FetchContent clones the pinned SHA. | — |
 | 2026-12-22 | Line endings | Global `core.autocrlf=true` + DrvFS: added `.gitattributes` (`* text=auto eol=lf`) and ran `git add --renormalize .`; `PLAN.md`/`PROGRESS.md` stored as LF. | — |

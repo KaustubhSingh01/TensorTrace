@@ -1,68 +1,152 @@
-cmake_minimum_required(VERSION 3.16)
-project(TensorTrace CXX)
+cmake_minimum_required(VERSION 3.20)
+project(TensorTrace LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -O2")
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-include_directories(include)
-
-option(WITH_LLAMA_CPP "Link against llama.cpp" OFF)
-option(WITH_CUDA      "Enable CUDA backend flags" OFF)
-
-if(WITH_LLAMA_CPP)
-    find_path(LLAMA_INC llama.h HINTS ${LLAMA_ROOT}/include)
-    find_library(LLAMA_LIB llama HINTS ${LLAMA_ROOT}/lib)
-    if(LLAMA_INC AND LLAMA_LIB)
-        message(STATUS "llama.cpp found: ${LLAMA_LIB}")
-        add_compile_definitions(LLAMA_CPP_AVAILABLE)
-        include_directories(${LLAMA_INC})
-    else()
-        message(WARNING "llama.cpp not found — building without model bridge")
-    endif()
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-if(WITH_CUDA)
-    add_compile_definitions(GGML_USE_CUDA)
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+option(TENSORTRACE_WERROR "Treat warnings in TensorTrace's own targets as errors" ON)
+option(TENSORTRACE_WITH_LLAMA "Build the optional llama.cpp/ggml bridge" OFF)
+set(LLAMA_CPP_DIR "" CACHE PATH "llama.cpp checkout/install prefix (used when TENSORTRACE_WITH_LLAMA=ON)")
+set(TENSORTRACE_SANITIZE "" CACHE STRING "Sanitizers to enable: empty, 'address,undefined' or 'thread'")
+set_property(CACHE TENSORTRACE_SANITIZE PROPERTY STRINGS "" "address,undefined" "thread")
+
+# ---------------------------------------------------------------------------
+# Sanitizers: applied to every target (FTXUI included) so instrumentation is complete.
+# ---------------------------------------------------------------------------
+if(TENSORTRACE_SANITIZE)
+  if(NOT TENSORTRACE_SANITIZE MATCHES "^(address,undefined|address|undefined|thread)$")
+    message(FATAL_ERROR "TENSORTRACE_SANITIZE must be empty, 'address,undefined', 'address', 'undefined' or 'thread' (got '${TENSORTRACE_SANITIZE}')")
+  endif()
+  add_compile_options(-fsanitize=${TENSORTRACE_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all -g)
+  add_link_options(-fsanitize=${TENSORTRACE_SANITIZE})
+  message(STATUS "TensorTrace: sanitizers enabled: ${TENSORTRACE_SANITIZE}")
 endif()
 
-add_library(tensortrace_hook SHARED hook/hook.cpp)
-target_include_directories(tensortrace_hook PRIVATE include)
-target_link_libraries(tensortrace_hook PRIVATE rt)
-set_target_properties(tensortrace_hook PROPERTIES
-    OUTPUT_NAME "tensortrace_hook"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-Wtsan TENSORTRACE_HAS_WTSAN)
+
+# Strict warnings for TensorTrace-owned targets only (third-party code is consumed as SYSTEM).
+function(tensortrace_set_warnings target)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  if(TENSORTRACE_WERROR)
+    target_compile_options(${target} PRIVATE -Werror)
+  endif()
+  if(TENSORTRACE_SANITIZE STREQUAL "thread" AND TENSORTRACE_HAS_WTSAN)
+    # GCC >= 12 warns that ThreadSanitizer does not model std::atomic_thread_fence (-Wtsan).
+    # All racing accesses in the seqlock are atomic word operations, so TSan still checks
+    # them; the fence ordering itself is covered by the stress tests in every preset.
+    target_compile_options(${target} PRIVATE -Wno-tsan)
+  endif()
+endfunction()
+
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# FTXUI v5.0.0, pinned by exact commit SHA.
+# Set TENSORTRACE_FTXUI_SOURCE_DIR (cache or environment) to a pre-fetched checkout of that
+# commit to share one source tree between build presets; each preset keeps its own binary dir.
+# ---------------------------------------------------------------------------
+include(FetchContent)
+set(TENSORTRACE_FTXUI_SHA "cdf28903a7781f97ba94d30b79c3a4b0c97ccce7") # tag v5.0.0
+set(TENSORTRACE_FTXUI_SOURCE_DIR "$ENV{TENSORTRACE_FTXUI_SOURCE_DIR}" CACHE PATH
+    "Optional pre-fetched FTXUI checkout at commit ${TENSORTRACE_FTXUI_SHA}")
+if(TENSORTRACE_FTXUI_SOURCE_DIR)
+  find_package(Git REQUIRED)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${TENSORTRACE_FTXUI_SOURCE_DIR}" rev-parse HEAD
+    OUTPUT_VARIABLE _tt_ftxui_head
+    RESULT_VARIABLE _tt_ftxui_rc
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT _tt_ftxui_rc EQUAL 0 OR NOT _tt_ftxui_head STREQUAL TENSORTRACE_FTXUI_SHA)
+    message(FATAL_ERROR
+      "TENSORTRACE_FTXUI_SOURCE_DIR='${TENSORTRACE_FTXUI_SOURCE_DIR}' is not a checkout of the "
+      "pinned FTXUI commit ${TENSORTRACE_FTXUI_SHA} (HEAD='${_tt_ftxui_head}').")
+  endif()
+  set(FETCHCONTENT_SOURCE_DIR_FTXUI "${TENSORTRACE_FTXUI_SOURCE_DIR}")
+  message(STATUS "FTXUI: using pre-fetched pinned checkout ${TENSORTRACE_FTXUI_SOURCE_DIR}")
+endif()
+
+set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(FTXUI_CLANG_TIDY OFF CACHE BOOL "" FORCE)   # keeps FTXUI's include dirs SYSTEM INTERFACE
+set(FTXUI_QUIET ON CACHE BOOL "" FORCE)
+
+FetchContent_Declare(ftxui
+  GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+  GIT_TAG        ${TENSORTRACE_FTXUI_SHA}
+  GIT_SHALLOW    FALSE   # a shallow clone cannot check out a bare commit SHA
 )
+FetchContent_MakeAvailable(ftxui)
 
-if(WITH_LLAMA_CPP AND DEFINED LLAMA_LIB)
-    add_library(ggml_bridge STATIC src/ggml_bridge.cpp)
-    target_include_directories(ggml_bridge PRIVATE include ${LLAMA_INC})
-    target_link_libraries(ggml_bridge PRIVATE ${LLAMA_LIB} tensortrace_hook)
-endif()
+# Belt and braces: consume FTXUI headers as SYSTEM so -Wpedantic -Werror never fires on them.
+foreach(_tt_ftxui_target screen dom component)
+  get_target_property(_tt_inc ${_tt_ftxui_target} INTERFACE_INCLUDE_DIRECTORIES)
+  if(_tt_inc)
+    set_property(TARGET ${_tt_ftxui_target} APPEND PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_tt_inc}")
+  endif()
+endforeach()
 
-find_package(ftxui QUIET)
-if(NOT ftxui_FOUND)
-    include(FetchContent)
-    FetchContent_Declare(ftxui
-        GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI
-        GIT_TAG        v5.0.0
-        GIT_SHALLOW    TRUE
-    )
-    FetchContent_MakeAvailable(ftxui)
-endif()
+# ---------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------
+add_library(tensortrace_hook SHARED hook/hook.cpp)
+target_include_directories(tensortrace_hook PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(tensortrace_hook PRIVATE rt Threads::Threads)
+set_target_properties(tensortrace_hook PROPERTIES
+  OUTPUT_NAME "tensortrace_hook"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+tensortrace_set_warnings(tensortrace_hook)
 
 add_executable(tensortrace src/tui_app.cpp)
-target_include_directories(tensortrace PRIVATE include)
-target_link_libraries(tensortrace PRIVATE
-    ftxui::screen ftxui::dom ftxui::component rt pthread)
-set_target_properties(tensortrace PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
+target_include_directories(tensortrace PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(tensortrace PRIVATE ftxui::screen ftxui::dom ftxui::component rt Threads::Threads)
+set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(tensortrace)
+
+add_executable(tensortrace_demo scripts/demo_runner.cpp)
+target_include_directories(tensortrace_demo PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(tensortrace_demo PRIVATE tensortrace_hook)
+set_target_properties(tensortrace_demo PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(tensortrace_demo)
+
+# Optional llama.cpp bridge: only when explicitly requested, and only if llama.cpp is really found.
+if(TENSORTRACE_WITH_LLAMA)
+  find_path(LLAMA_INC llama.h HINTS "${LLAMA_CPP_DIR}/include")
+  find_library(LLAMA_LIB llama HINTS "${LLAMA_CPP_DIR}/lib" "${LLAMA_CPP_DIR}/build/bin" "${LLAMA_CPP_DIR}/build/src")
+  if(LLAMA_INC AND LLAMA_LIB)
+    message(STATUS "llama.cpp found: ${LLAMA_LIB}")
+    add_library(ggml_bridge STATIC src/ggml_bridge.cpp)
+    target_compile_definitions(ggml_bridge PRIVATE LLAMA_CPP_AVAILABLE)
+    target_include_directories(ggml_bridge PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_include_directories(ggml_bridge SYSTEM PRIVATE "${LLAMA_INC}")
+    target_link_libraries(ggml_bridge PRIVATE "${LLAMA_LIB}" tensortrace_hook)
+    tensortrace_set_warnings(ggml_bridge)
+  else()
+    message(FATAL_ERROR
+      "TENSORTRACE_WITH_LLAMA=ON but llama.h / libllama were not found under LLAMA_CPP_DIR='${LLAMA_CPP_DIR}'.")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+enable_testing()
 
 add_executable(test_ring tests/test_ring.cpp)
-target_include_directories(test_ring PRIVATE include)
+target_include_directories(test_ring PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_ring PRIVATE tensortrace_hook rt)
-set_target_properties(test_ring PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
+set_target_properties(test_ring PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_ring)
+add_test(NAME test_ring COMMAND test_ring)
