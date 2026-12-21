@@ -336,7 +336,20 @@ int open_locked(const ttrc_session_config* cfg) noexcept {
             if (errno == ENOENT) continue; // vanished meanwhile: retry the exclusive create
             return TTRC_E_BUSY;
         }
-        if (flock(old, LOCK_EX | LOCK_NB) != 0 || !looks_like_ring(old)) {
+        // Readers probe liveness with a LOCK_SH held for microseconds: retry briefly before
+        // concluding that a live writer owns the name.
+        bool locked = false;
+        for (int i = 0; i < 5 && !locked; ++i) {
+            if (flock(old, LOCK_EX | LOCK_NB) == 0) {
+                locked = true;
+            } else if (errno == EWOULDBLOCK) {
+                const timespec pause{0, 1000000}; // 1 ms
+                nanosleep(&pause, nullptr);
+            } else {
+                break;
+            }
+        }
+        if (!locked || !looks_like_ring(old)) {
             close(old);
             return TTRC_E_BUSY;
         }

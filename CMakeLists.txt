@@ -111,6 +111,15 @@ set_target_properties(tensortrace_hook PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON)
 tensortrace_set_warnings(tensortrace_hook)
 
+# Consumer-side core shared by the TUI, the CLI and the tests.
+add_library(tensortrace_core STATIC
+  src/core/ring_reader.cpp)
+target_include_directories(tensortrace_core PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(tensortrace_core PUBLIC rt Threads::Threads)
+tensortrace_set_warnings(tensortrace_core)
+
 add_executable(tensortrace src/tui_app.cpp)
 target_include_directories(tensortrace PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(tensortrace PRIVATE ftxui::screen ftxui::dom ftxui::component rt Threads::Threads)
@@ -165,7 +174,7 @@ endfunction()
 
 add_executable(test_ring tests/test_ring.cpp)
 target_include_directories(test_ring PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(test_ring PRIVATE tensortrace_hook rt)
+target_link_libraries(test_ring PRIVATE tensortrace_core tensortrace_hook rt Threads::Threads)
 set_target_properties(test_ring PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_ring)
 tensortrace_add_test(test_ring test_ring)
