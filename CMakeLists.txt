@@ -144,9 +144,26 @@ endif()
 # ---------------------------------------------------------------------------
 enable_testing()
 
+# GCC's ThreadSanitizer runtime aborts with "FATAL: ThreadSanitizer: unexpected memory mapping"
+# on kernels whose ASLR entropy (vm.mmap_rnd_bits) exceeds what it supports, e.g. WSL2 6.6.
+# Running TSan tests with ASLR disabled (setarch -R) avoids that without root.
+set(TENSORTRACE_TEST_LAUNCHER "")
+if(TENSORTRACE_SANITIZE STREQUAL "thread")
+  find_program(TENSORTRACE_SETARCH_EXECUTABLE setarch)
+  if(TENSORTRACE_SETARCH_EXECUTABLE)
+    set(TENSORTRACE_TEST_LAUNCHER "${TENSORTRACE_SETARCH_EXECUTABLE}" -R)
+  else()
+    message(WARNING "setarch not found: TSan tests may abort on kernels with high ASLR entropy")
+  endif()
+endif()
+
+function(tensortrace_add_test name target)
+  add_test(NAME ${name} COMMAND ${TENSORTRACE_TEST_LAUNCHER} $<TARGET_FILE:${target}> ${ARGN})
+endfunction()
+
 add_executable(test_ring tests/test_ring.cpp)
 target_include_directories(test_ring PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test_ring PRIVATE tensortrace_hook rt)
 set_target_properties(test_ring PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_ring)
-add_test(NAME test_ring COMMAND test_ring)
+tensortrace_add_test(test_ring test_ring)
