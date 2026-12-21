@@ -3,6 +3,7 @@
 #include <cstring>
 #include <cstdio>
 #include <atomic>
+#include <string>
 
 constexpr const char* SHM_NAME       = "/tensortrace";
 constexpr size_t      RING_CAPACITY  = 512;
@@ -79,9 +80,10 @@ inline const char* layer_kind_str(LayerKind k) {
     }
 }
 
-inline const char* device_kind_str(DeviceKind d, uint8_t idx) {
-    static char buf[32];
-    if (d == DeviceKind::CUDA) { snprintf(buf, sizeof(buf), "CUDA[GPU %d]", (int)idx); return buf; }
+// Thread-safe (audit L4): returns a value instead of a pointer into one static buffer, so two
+// calls in one expression or from two threads can no longer clobber each other.
+inline std::string device_kind_str(DeviceKind d, uint8_t idx) {
+    if (d == DeviceKind::CUDA) return "CUDA[GPU " + std::to_string(unsigned(idx)) + "]";
     if (d == DeviceKind::MPS)  return "MPS";
     return "CPU";
 }

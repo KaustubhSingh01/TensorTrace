@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TensorTrace LANGUAGES C CXX)
+project(TensorTrace VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -113,16 +113,18 @@ tensortrace_set_warnings(tensortrace_hook)
 
 # Consumer-side core shared by the TUI, the CLI and the tests.
 add_library(tensortrace_core STATIC
-  src/core/ring_reader.cpp)
+  src/core/ring_reader.cpp
+  src/core/exporters.cpp)
 target_include_directories(tensortrace_core PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
+target_compile_definitions(tensortrace_core PRIVATE TENSORTRACE_VERSION_STRING="${PROJECT_VERSION}")
 target_link_libraries(tensortrace_core PUBLIC rt Threads::Threads)
 tensortrace_set_warnings(tensortrace_core)
 
 add_executable(tensortrace src/tui_app.cpp)
 target_include_directories(tensortrace PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(tensortrace PRIVATE ftxui::screen ftxui::dom ftxui::component rt Threads::Threads)
+target_link_libraries(tensortrace PRIVATE tensortrace_core ftxui::screen ftxui::dom ftxui::component rt Threads::Threads)
 set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace)
 
@@ -185,3 +187,9 @@ target_link_libraries(test_protocol_layout PRIVATE tensortrace_hook rt Threads::
 set_target_properties(test_protocol_layout PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_protocol_layout)
 tensortrace_add_test(test_protocol_layout test_protocol_layout)
+
+add_executable(test_session_and_export tests/test_session_and_export.cpp)
+target_link_libraries(test_session_and_export PRIVATE tensortrace_core)
+set_target_properties(test_session_and_export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_session_and_export)
+tensortrace_add_test(test_session_and_export test_session_and_export)

@@ -14,10 +14,10 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
-#include <fstream>
 #include <deque>
 
 #include "shm_protocol.hpp"
+#include "tensortrace/exporters.hpp"
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/screen_interactive.hpp>
@@ -104,8 +104,11 @@ static RingBuffer*       g_ring = nullptr;
 static int               g_fd   = -1;
 static State             g_st;
 static std::atomic<bool> g_run {true};
-static std::ofstream     g_jsonl;
-static std::ofstream     g_csv;
+// Exports go to private files (audit L5): $XDG_RUNTIME_DIR/tensortrace or a fresh 0700
+// mkdtemp directory, created 0600 with O_EXCL | O_NOFOLLOW (no fixed, guessable /tmp paths).
+static tt::FileWriter    g_jsonl;
+static tt::FileWriter    g_csv;
+static std::string       g_export_note;
 
 static bool shm_attach() {
     int fd = shm_open(SHM_NAME, O_RDWR, 0666);
@@ -230,40 +233,72 @@ static void update_token_tracking(const LayerPacket& p) {
         g_st.token_counter++;
 }
 
+// RFC 8259 records (audit M7): names escaped, NaN/Inf written as null.
 static void export_jsonl(const LayerPacket& p) {
     if (!g_jsonl.is_open()) return;
-    g_jsonl << "{\"id\":" << p.packet_id
-            << ",\"ts\":"  << p.timestamp_ns
-            << ",\"lat\":" << p.latency_ns
-            << ",\"name\":\"" << p.layer_name << "\""
-            << ",\"kind\":" << (int)p.kind
-            << ",\"dev\":"  << (int)p.device
-            << ",\"dtype\":"<< (int)p.dtype
-            << ",\"shape\":[";
-    for (int i=0; i<p.ndim; i++) { if(i) g_jsonl<<","; g_jsonl<<p.shape[i]; }
-    g_jsonl << "],\"mean\":"    << p.mean
-            << ",\"max\":"      << p.max_val
-            << ",\"min\":"      << p.min_val
-            << ",\"sparsity\":" << p.sparsity
-            << ",\"anomaly\":"  << (int)p.anomaly
-            << "}\n";
+    std::string o = "{\"id\":";
+    tt::json_append_uint(o, p.packet_id);
+    o += ",\"ts\":";
+    tt::json_append_uint(o, p.timestamp_ns);
+    o += ",\"lat\":";
+    tt::json_append_uint(o, p.latency_ns);
+    o += ",\"name\":";
+    tt::json_append_string(o, std::string_view(p.layer_name, strnlen(p.layer_name, sizeof p.layer_name)));
+    o += ",\"kind\":";
+    tt::json_append_int(o, (int)p.kind);
+    o += ",\"dev\":";
+    tt::json_append_int(o, (int)p.device);
+    o += ",\"dtype\":";
+    tt::json_append_int(o, (int)p.dtype);
+    o += ",\"shape\":[";
+    for (int i = 0; i < p.ndim && i < 8; i++) { if (i) o += ","; tt::json_append_int(o, p.shape[i]); }
+    o += "],\"mean\":";
+    tt::json_append_number(o, p.mean);
+    o += ",\"max\":";
+    tt::json_append_number(o, p.max_val);
+    o += ",\"min\":";
+    tt::json_append_number(o, p.min_val);
+    o += ",\"sparsity\":";
+    tt::json_append_number(o, p.sparsity);
+    o += ",\"anomaly\":";
+    tt::json_append_int(o, (int)p.anomaly);
+    o += "}";
+    g_jsonl.write_line(o);
 }
 
 static void export_csv(const LayerPacket& p) {
     if (!g_csv.is_open()) return;
-    g_csv << p.packet_id    << ","
-          << p.timestamp_ns << ","
-          << p.latency_ns   << ","
-          << "\"" << p.layer_name << "\","
-          << layer_kind_str(p.kind) << ","
-          << device_kind_str(p.device, p.device_index) << ","
-          << dtype_str(p.dtype)     << ","
-          << p.mean    << ","
-          << p.max_val << ","
-          << p.min_val << ","
-          << p.sparsity<< ","
-          << (int)p.anomaly
-          << "\n";
+    std::string o = std::to_string(p.packet_id) + "," + std::to_string(p.timestamp_ns) + "," +
+                    std::to_string(p.latency_ns) + ",";
+    tt::csv_append_field(o, std::string_view(p.layer_name, strnlen(p.layer_name, sizeof p.layer_name)));
+    o += ",";
+    o += layer_kind_str(p.kind);
+    o += ",";
+    o += device_kind_str(p.device, p.device_index);
+    o += ",";
+    o += dtype_str(p.dtype);
+    for (float v : {p.mean, p.max_val, p.min_val, p.sparsity}) {
+        o += ",";
+        if (std::isnan(v)) o += "nan";
+        else if (std::isinf(v)) o += v > 0 ? "inf" : "-inf";
+        else o += std::to_string(v);
+    }
+    o += "," + std::to_string((int)p.anomaly) + "\r\n";
+    g_csv.write(o);
+}
+
+// Opens a new private export file; on failure the reason is shown in the status bar.
+static bool open_export(tt::FileWriter& w, const char* ext) {
+    std::string err, path;
+    const std::string dir = tt::private_export_dir(&err);
+    const int fd = dir.empty() ? -1 : tt::create_unique_export_file(dir, "tensortrace", ext, &path, &err);
+    if (fd < 0) {
+        g_export_note = "export failed: " + err;
+        return false;
+    }
+    w = tt::FileWriter(fd);
+    g_export_note = path;
+    return true;
 }
 
 static void poll_thread() {
@@ -832,6 +867,7 @@ static Element statusbar() {
     items.push_back(filler());
     if (g_st.exp_jsonl) items.push_back(text(" JSONL ") | bold | color(Color::Red));
     if (g_st.exp_csv)   items.push_back(text(" CSV ")  | bold | color(Color::Magenta));
+    if (!g_export_note.empty()) items.push_back(text(" " + g_export_note + " ") | color(Color::GrayDark));
     items.push_back(text(g_st.shm_ok ? " \xe2\x97\x8f live " : " \xe2\x97\x8b wait ")
         | color(g_st.shm_ok ? Color::Green : Color::Yellow));
     items.push_back(text("  [Tab] panel  [E] JSONL  [V] CSV  [C] compare  [Q] quit  ")
@@ -871,7 +907,13 @@ int main() {
         if (e == Event::Character('e') || e == Event::Character('E')) {
             std::lock_guard<std::mutex> lk(g_st.mu);
             if (!g_st.exp_jsonl) {
-                g_jsonl.open("/tmp/tensortrace.jsonl", std::ios::app);
+                if (open_export(g_jsonl, ".jsonl")) {
+                    tt::RunManifest m;
+                    m.backend = "v1-shm";
+                    m.session = SHM_NAME;
+                    g_jsonl.write_line(tt::jsonl_header_line(m, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count()));
+                }
                 g_st.exp_jsonl = g_jsonl.is_open();
             } else {
                 g_jsonl.close(); g_st.exp_jsonl = false;
@@ -881,11 +923,9 @@ int main() {
         if (e == Event::Character('v') || e == Event::Character('V')) {
             std::lock_guard<std::mutex> lk(g_st.mu);
             if (!g_st.exp_csv) {
-                bool new_file = !std::ifstream("/tmp/tensortrace.csv").good();
-                g_csv.open("/tmp/tensortrace.csv", std::ios::app);
-                if (g_csv.is_open() && new_file)
-                    g_csv << "id,timestamp_ns,latency_ns,layer,kind,device,dtype,"
-                          << "mean,max,min,sparsity,anomaly\n";
+                if (open_export(g_csv, ".csv"))
+                    g_csv.write("id,timestamp_ns,latency_ns,layer,kind,device,dtype,"
+                                "mean,max,min,sparsity,anomaly\r\n");
                 g_st.exp_csv = g_csv.is_open();
             } else {
                 g_csv.close(); g_st.exp_csv = false;
