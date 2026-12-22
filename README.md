@@ -295,6 +295,57 @@ symlink, and an existing file is replaced only with `--force`. Exit codes: 0 whe
 recording was exported, 1 when it is damaged (the output holds every record before the damage),
 2 for invalid arguments, a recording that cannot be opened or an output that cannot be written.
 
+## Overhead
+
+`benchmarks/bench_overhead.py` runs the same greedy generation without a tracer (baseline), with the
+fast-mode tracer and with the deep-mode tracer, and checks that the traced runs produce exactly the
+baseline's token IDs. The modes share one model, loaded with eager attention (deep mode needs the
+attention weights), run after warm-up generations, and alternate in an order rotated every round.
+tok/s = new tokens / median wall time of `generate()` (prefill included); overhead = median over
+the rounds of the per-round wall-time ratio to the baseline; ITL = the gaps between consecutive
+tokens, pooled over the rounds. Only the producer runs: no TUI or recorder reads the ring while a
+run is timed. The raw runs (token IDs, environment, `nvidia-smi` samples) are in
+`benchmarks/results/`, with `RESULTS.md` generated from them.
+
+Measured on 2026-12-22 at commit `fab8a18`: AMD Ryzen 7 7840HS (PyTorch with 8 threads), NVIDIA
+GeForce RTX 4050 Laptop GPU (driver 580.88), WSL2 (kernel 6.6.87.1), Python 3.12.3, torch
+2.14.1+cu130, transformers 5.27.1. Synthetic: a randomly initialised Qwen2-architecture model
+(8 layers, hidden 256, 9.7 M parameters), prompt 64 tokens, 64 new tokens, 5 rounds.
+Qwen2.5-0.5B-Instruct (494 M parameters, revision `7ae5576`): the default chat prompt of
+`tensortrace-py run-hf` (43 tokens), 32 new tokens, 3 rounds.
+
+| Backend / Model | Mode | tok/s | Overhead % | TTFT (ms) | ITL p50/p95/p99 (ms) | Peak VRAM / RSS | Greedy Match |
+|---|---|---|---|---|---|---|---|
+| PyTorch cpu f32 / synthetic | baseline | 124.62 | 0.0 (reference) | 14.1 | 8.20 / 9.27 / 9.93 | 721 MiB RSS | reference (5/5 runs identical) |
+| PyTorch cpu f32 / synthetic | fast | 96.09 | +29.7 | 19.2 | 10.74 / 12.42 / 14.68 | 759 MiB RSS | exact (5/5 runs) |
+| PyTorch cpu f32 / synthetic | deep | 64.34 | +98.1 | 38.2 | 15.47 / 17.23 / 19.97 | 773 MiB RSS | exact (5/5 runs) |
+| PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | baseline | 6.85 | 0.0 (reference) | 213.1 | 141.80 / 152.55 / 193.69 | 2,622 MiB RSS | reference (3/3 runs identical) |
+| PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | fast | 6.50 | +5.3 | 290.0 | 148.91 / 158.28 / 167.69 | 2,799 MiB RSS | exact (3/3 runs) |
+| PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | deep | 5.61 | +18.9 | 411.4 | 164.33 / 196.47 / 237.01 | 2,928 MiB RSS | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | baseline | 3.21 | 0.0 (reference) | 425.9 | 306.75 / 312.09 / 322.54 | 964 MiB VRAM | reference (3/3 runs identical) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | fast | 2.85 | +13.0 | 563.5 | 343.80 / 353.63 / 370.73 | 1,141 MiB VRAM | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | deep | 2.22 | +45.4 | 757.4 | 439.89 / 450.41 / 547.09 | 1,243 MiB VRAM | exact (3/3 runs) |
+
+**GPU clock cap.** The GPU rows were measured with the GPU held at a 210 MHz SM clock (its maximum
+is 3105 MHz): in all 406 `nvidia-smi` samples taken while they ran, the software power cap was
+active, with a power reading of 77.2–78.1 W against a 50.0 W enforced limit; the GPU stayed in
+P-states P3–P5, and 400 of the samples also reported software thermal slowdown at 44–48 °C. The
+cause was not investigated. The GPU tok/s therefore come from a GPU at 7 % of its maximum SM clock
+(the CPU runs the same model faster here), and the GPU overhead percentages compare the three modes
+under that cap only: they are not the overhead at full clocks, which was not measured.
+
+The relative overhead depends on how long a step takes: the synthetic model's decode step takes
+about 8 ms, so the tracer's work per hooked module (statistics, packets) is a large share of it, while on
+Qwen2.5-0.5B on the CPU (about 140 ms per token) fast mode costs 5.3 % and deep mode 18.9 %.
+
+```bash
+# reproduce (results go to benchmarks/results/; RESULTS.md is regenerated)
+.venv/bin/python benchmarks/bench_overhead.py --synthetic --device cpu --new-tokens 64 --rounds 5
+Q='--model Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775 --local-files-only'
+.venv/bin/python benchmarks/bench_overhead.py $Q --device cuda --dtype bf16
+.venv/bin/python benchmarks/bench_overhead.py $Q --device cpu --dtype f32
+```
+
 ## TUI controls
 
 Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
@@ -352,6 +403,9 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `python/tensortrace/parquet_export.py` | `export-parquet`: a recording (decoded by `tensortrace export --format jsonl`) or JSONL as a typed Parquet table |
 | `tests/test_ggml_bridge.cpp` | Bridge tests: the stub's contract, or real ggml tensors (F32 / F16 / BF16 / Q4_0 / Q8_0 / Q4_K, views, backend buffers) read back through the `ShmReader` |
 | `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
+| `benchmarks/bench_overhead.py`, `benchmarks/results/` | Tracer overhead benchmark: baseline vs fast vs deep (tok/s, TTFT, ITL p50 / p95 / p99, peak VRAM or RSS, exact greedy token match, `nvidia-smi` clocks and throttle reasons); the raw JSON of each configuration and the generated `RESULTS.md` |
+| `tests/python/test_bench_overhead.py` | The benchmark end to end on a small synthetic model: rotated rounds, JSON and table, exact token match, argument errors, no ring left behind |
+| `cmake/TensorTraceConfig.cmake.in`, `cmake/test_install_consumer.cmake`, `tests/install_consumer/` | The CMake package (`find_package(TensorTrace)`) and the `install_consumer` test: install into the build tree, build a project against it, run it and the installed binaries |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
 ## Architecture
