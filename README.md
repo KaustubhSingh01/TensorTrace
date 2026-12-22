@@ -61,17 +61,11 @@ install_ggml_hook(ctx);
 ./build/bin/tensortrace
 ```
 
-### With a HuggingFace / PyTorch model
+### From Python
 
-```bash
-pip install transformers torch
-python scripts/torch_hook.py \
-    --model meta-llama/Llama-3-8B-Instruct \
-    --prompt "Explain attention in one sentence."
-
-# in a second terminal:
-./build/bin/tensortrace
-```
+The v1 `scripts/torch_hook.py` shim wrote its own copy of the wire format and was removed in
+v2. Python producers call `libtensortrace_hook.so` through the verified ctypes binding
+`python/tensortrace/_ffi.py`; the PyTorch tracer is built on top of it in Phase 2.
 
 ## TUI controls
 
@@ -97,7 +91,7 @@ python scripts/torch_hook.py \
 | `src/tui_app.cpp` → `tensortrace` | Five-panel TUI built with ftxui |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
 | `scripts/demo_runner.cpp` | Fake 8-layer transformer — realistic timing, causal attention, deliberate anomalies |
-| `scripts/torch_hook.py` | PyTorch `register_forward_hook` shim for HuggingFace models |
+| `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
 ## Architecture
@@ -109,7 +103,7 @@ Model process (llama.cpp or PyTorch)
   │     └── ggml_bridge.cpp
   │
   └── register_forward_hook()    ← PyTorch API
-        └── torch_hook.py
+        └── tensortrace._ffi (ctypes)
               │
               ▼
         hook.cpp  (libtensortrace_hook.so)

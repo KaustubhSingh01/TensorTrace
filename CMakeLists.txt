@@ -194,3 +194,10 @@ target_link_libraries(test_session_and_export PRIVATE tensortrace_core)
 set_target_properties(test_session_and_export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_session_and_export)
 tensortrace_add_test(test_session_and_export test_session_and_export)
+
+# Lossless ring dump through the production ShmReader, used by the Python cross-language
+# contract test (tests/python/test_cross_lang_contract.py).
+add_executable(tt_ring_dump tests/tools/tt_ring_dump.cpp)
+target_link_libraries(tt_ring_dump PRIVATE tensortrace_core)
+set_target_properties(tt_ring_dump PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(tt_ring_dump)

@@ -77,10 +77,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build libtensortrace_hook.so (release preset)
+      - name: Build libtensortrace_hook.so + tt_ring_dump (release preset)
         run: |
           cmake --preset release
-          cmake --build --preset release -j "$(nproc)" --target tensortrace_hook
+          cmake --build --preset release -j "$(nproc)" --target tensortrace_hook tt_ring_dump
 
       - name: Install package with CPU torch
         run: |

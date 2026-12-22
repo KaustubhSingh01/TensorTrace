@@ -152,6 +152,13 @@ int32_t resolve_index(int32_t index, const char* name) noexcept {
 }
 
 uint16_t clamp_u16(uint32_t v) noexcept { return v > 0xFFFFu ? uint16_t(0xFFFFu) : uint16_t(v); }
+
+// Attention head identity: total_heads 0 means unknown; otherwise head_idx names one of the
+// heads. Both must fit the 16-bit wire fields. Anything else would reach every reader as a
+// packet it has to repair, so the producer rejects it (TTRC_E_INVAL).
+bool valid_heads(uint32_t head_idx, uint32_t total_heads) noexcept {
+    return head_idx <= 0xFFFFu && total_heads <= 0xFFFFu && (total_heads == 0 || head_idx < total_heads);
+}
 uint8_t clamp_u8(uint32_t v) noexcept { return v > 0xFFu ? uint8_t(0xFFu) : uint8_t(v); }
 
 void stamp(PacketPayload& p, tt::PacketType type) noexcept {
@@ -207,6 +214,7 @@ int copy_attn_tile(PacketPayload& p, const float* src, uint32_t rows, uint32_t c
 }
 
 int fill_layer_stats(PacketPayload& p, const ttrc_layer_stats& s) noexcept {
+    if (!valid_heads(s.attn_head_idx, s.attn_total_heads)) return TTRC_E_INVAL;
     stamp(p, tt::PacketType::LayerStats);
     if (copy_utf8(p.layer_name, sizeof p.layer_name, s.name)) p.flags |= TTRC_FLAG_NAME_TRUNCATED;
     if (copy_utf8(p.extra_tag, sizeof p.extra_tag, s.extra_tag)) p.flags |= TTRC_FLAG_TAG_TRUNCATED;
@@ -707,7 +715,8 @@ int ttrc_publish_layer_stats(const ttrc_layer_stats* stats) {
 
 int ttrc_publish_attn_tile(const ttrc_attn_tile* tile) {
     if (!abi_ok(tile)) return TTRC_E_ABI;
-    if (tile->name == nullptr || tile->data == nullptr || tile->rows == 0 || tile->cols == 0) {
+    if (tile->name == nullptr || tile->data == nullptr || tile->rows == 0 || tile->cols == 0 ||
+        !valid_heads(tile->head_idx, tile->total_heads)) {
         return TTRC_E_INVAL;
     }
     PacketPayload p{};

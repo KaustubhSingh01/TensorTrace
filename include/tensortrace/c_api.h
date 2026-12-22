@@ -187,8 +187,8 @@ typedef struct ttrc_layer_stats {
     uint32_t attn_rows;
     uint32_t attn_cols;
     uint32_t attn_row_stride;
-    uint32_t attn_head_idx;
-    uint32_t attn_total_heads;
+    uint32_t attn_head_idx;    /* < attn_total_heads, or any value <= 0xFFFF when it is 0 */
+    uint32_t attn_total_heads; /* 0: unknown; <= 0xFFFF (else TTRC_E_INVAL) */
     float attn_entropy; /* exact metrics computed before any downsampling */
     float attn_max;
     float attn_sink_mass;
@@ -204,8 +204,8 @@ typedef struct ttrc_attn_tile {
     int32_t layer_index;
     uint32_t phase;
     uint64_t token_index;
-    uint32_t head_idx;
-    uint32_t total_heads;
+    uint32_t head_idx;    /* < total_heads when total_heads != 0 (else TTRC_E_INVAL) */
+    uint32_t total_heads; /* 0: unknown; <= 0xFFFF */
     const float* data; /* row-major, rows x cols, row_stride floats per row */
     uint32_t rows;
     uint32_t cols;

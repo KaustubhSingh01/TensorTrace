@@ -39,9 +39,6 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Legacy v1 producer with a duplicated wire layout (audit C1); it is deleted in P1.5,
-# together with this exclusion.
-extend-exclude = ["scripts/torch_hook.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I", "UP"]

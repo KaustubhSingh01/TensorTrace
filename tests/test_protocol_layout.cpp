@@ -508,6 +508,27 @@ void test_session_and_publish() {
               p.layer_index == 2,
           "head index / total / layer index");
     CHECK(p.aux_u64 == ((1ull << 32) | 300u) && p.attn_rows == 1 && p.attn_cols == 3, "q_len/k_len kept");
+    {
+        const uint64_t before = p.packet_id;
+        auto bad = at;
+        bad.head_idx = 14; // == total_heads
+        const int rc_head = ttrc_publish_attn_tile(&bad);
+        bad.head_idx = 0;
+        bad.total_heads = 0x10000;
+        const int rc_total = ttrc_publish_attn_tile(&bad);
+        bad.total_heads = 0;
+        bad.head_idx = 7; // unknown total: any 16-bit index
+        const int rc_unknown = ttrc_publish_attn_tile(&bad);
+        auto ls = make<ttrc_layer_stats>();
+        ls.name = "model.layers.2.self_attn";
+        ls.attn_head_idx = 4;
+        ls.attn_total_heads = 4;
+        const int rc_layer = ttrc_publish_layer_stats(&ls);
+        ring.last(p);
+        CHECK(rc_head == TTRC_E_INVAL && rc_total == TTRC_E_INVAL && rc_layer == TTRC_E_INVAL &&
+                  rc_unknown == TTRC_OK && p.packet_id == before + 1 && p.attn_head_idx == 7,
+              "head_idx >= total_heads and > 16-bit head counts rejected at the producer");
+    }
     CHECK(p.attn_entropy == 1.04f && p.attn_sink_mass == 0.5f &&
               (p.stats_valid & (TTRC_STATS_ATTN_TILE | TTRC_STATS_ATTN_METRICS)) ==
                   (TTRC_STATS_ATTN_TILE | TTRC_STATS_ATTN_METRICS),
@@ -670,6 +691,7 @@ void test_fork_detach() {
     cfg.capacity = 16;
     CHECK(ttrc_session_open(&cfg) == TTRC_OK, "parent session open");
     const std::string name = current_name();
+    std::fflush(nullptr); // the child exits normally: it must not re-emit buffered parent output
     const pid_t pid = fork();
     if (pid == 0) {
         auto s = basic_stats("child.layer");
