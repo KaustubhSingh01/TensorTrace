@@ -437,6 +437,20 @@ void test_demo_session(tt::SessionState& s, const DemoResult& r, const tt::demo:
                 std::fclose(f);
             }
         }
+        for (const Size& z : {Size{200, 60}, Size{80, 24}, Size{60, 16}}) { // the ? overlay, first page
+            for (const bool replay : {false, true}) {
+                tui::ViewState hv;
+                hv.help = true;
+                hv.replay = replay;
+                const std::string path = std::string(dir) + "/help_" + (replay ? "replay_" : "live_") +
+                                         std::to_string(z.w) + "x" + std::to_string(z.h) + ".txt";
+                if (std::FILE* f = std::fopen(path.c_str(), "w")) {
+                    const std::string out = text_of(draw(tui::render_dashboard(s, hv, st, z.w, z.h), z.w, z.h));
+                    std::fwrite(out.data(), 1, out.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
     }
     CHECK(has(txt, "model") && has(txt, "layers") && has(txt, "embed_tokens"), "TOPOLOGY lists the module tree");
     CHECK(has(txt, "STAT") && has(txt, "TOKN") && has(txt, "ATTN"), "STREAM shows LayerStats, AttnHead and TokenBoundary rows");
@@ -942,6 +956,242 @@ void build_hostile(tt::SessionState& s) {
     }
 }
 
+// ---- help overlay and footer key legend (P5.1) ---------------------------------------------------
+// The help overlay drawn alone: its size and its rows inside the rounded border.
+struct HelpBox {
+    int width = 0, height = 0;     // border included
+    std::vector<std::string> rows; // inside the border
+};
+
+HelpBox help_box(tui::ViewState& v, int w, int h) {
+    // Laid out as in the dashboard (`| center` in a dbox), where a container gives the box its
+    // size requirement, here at the top-left corner. Drawn as the root element it would get the
+    // whole screen, and FTXUI v5's size(EQUAL) then leaves its child value + 2 cells
+    // (dom/size.cpp, Size::SetBox), which the dashboard never does.
+    const ftxui::Screen sc =
+        draw(ftxui::vbox({ftxui::hbox({tui::render_help(v, w, h), ftxui::filler()}), ftxui::filler()}), w, h);
+    int bw = 1, bh = 1;
+    while (bw < sc.dimx() && sc.PixelAt(bw, 0).character != "\u256e") ++bw; // top-right corner
+    while (bh < sc.dimy() && sc.PixelAt(0, bh).character != "\u2570") ++bh; // bottom-left corner
+    HelpBox b;
+    b.width = bw + 1;
+    b.height = bh + 1;
+    for (int y = 1; y < bh; ++y) {
+        std::string row;
+        for (int x = 1; x < bw; ++x) row += sc.PixelAt(x, y).character;
+        b.rows.push_back(std::move(row));
+    }
+    return b;
+}
+
+// The help box inside a whole dashboard frame, found by its " HELP " title: its corners and
+// whether every border cell is the plain rounded-border character (FTXUI would turn a cell
+// that touches another border into a junction such as \u2524 unless the overlay prevents it).
+struct HelpFrame {
+    bool found = false, intact = false;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+
+HelpFrame help_in_frame(const ftxui::Screen& sc) {
+    HelpFrame f;
+    const auto at = [&](int x, int y) { return sc.PixelAt(x, y).character; };
+    for (int y = 0; y < sc.dimy() && !f.found; ++y) {
+        for (int x = 0; x + 6 < sc.dimx() && !f.found; ++x) {
+            if (at(x, y) != "\u256d" || at(x + 2, y) != "H" || at(x + 5, y) != "P") continue;
+            f.found = true;
+            f.x0 = x;
+            f.y0 = y;
+            f.x1 = x + 7;
+            while (f.x1 < sc.dimx() && at(f.x1, y) == "\u2500") ++f.x1;
+            f.y1 = y + 1;
+            while (f.y1 < sc.dimy() && at(x, f.y1) == "\u2502") ++f.y1;
+        }
+    }
+    if (!f.found || f.x1 >= sc.dimx() || f.y1 >= sc.dimy()) return f;
+    bool ok = at(f.x1, f.y0) == "\u256e" && at(f.x0, f.y1) == "\u2570" && at(f.x1, f.y1) == "\u256f";
+    for (int y = f.y0 + 1; y < f.y1; ++y) ok = ok && at(f.x1, y) == "\u2502";
+    for (int x = f.x0 + 1; x < f.x1; ++x) ok = ok && at(x, f.y1) == "\u2500";
+    f.intact = ok;
+    return f;
+}
+
+// Runs of spaces become one space, none at the ends.
+std::string squeeze(std::string_view s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == ' ' && (out.empty() || out.back() == ' ')) continue;
+        out += c;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+// A key-hint line split into its " · " items, the spaces around it trimmed.
+std::vector<std::string> hint_items(std::string line) {
+    while (!line.empty() && line.back() == ' ') line.pop_back();
+    size_t pos = line.find_first_not_of(' ');
+    if (pos == std::string::npos) return {};
+    const std::string sep = " \u00b7 ";
+    std::vector<std::string> out;
+    for (;;) {
+        const size_t end = line.find(sep, pos);
+        out.push_back(line.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+        if (end == std::string::npos) return out;
+        pos = end + sep.size();
+    }
+}
+
+// The footer legend at every width from 60 to 200 columns, live and replay, each panel focused:
+// only whole items of the full legend, "…" (just before "? help") standing for the ones left
+// out, and the way out ("? help · q quit") always last.
+void test_hint_line_items(tt::SessionState& s) {
+    std::printf("\n-- footer key legend: whole items at every width --\n");
+    const tui::SourceStatus st = status_for("attached", "/tt_hint");
+    for (const bool replay : {false, true}) {
+        for (int p = 0; p < tui::kPanelCount; ++p) {
+            tui::ViewState v;
+            v.replay = replay;
+            v.focus = static_cast<tui::Panel>(p);
+            const std::string what =
+                std::string(replay ? "replay" : "live") + " legend, " + std::string(tui::panel_title(v.focus));
+            const auto items_at = [&](int w) {
+                return hint_items(line_of(draw(tui::render_dashboard(s, v, st, w, 16), w, 16), 14));
+            };
+            const std::vector<std::string> all = items_at(400);
+            const auto in_all = [&](const std::string& item) {
+                return std::find(all.begin(), all.end(), item) != all.end();
+            };
+            CHECK(all.size() >= 4 && !in_all("\u2026") && all[all.size() - 2] == "? help" && all.back() == "q quit",
+                  what + ": at 400 columns every item is shown, the way out last");
+            int bad = 0, shortened = 0;
+            std::string first_bad;
+            for (int w = 60; w <= 200; ++w) {
+                const std::vector<std::string> got = items_at(w);
+                bool ok = got.size() >= 3 && got[got.size() - 2] == "? help" && got.back() == "q quit";
+                for (size_t i = 0; ok && i + 2 < got.size(); ++i) {
+                    if (got[i] == "\u2026") {
+                        ok = i + 3 == got.size();
+                        ++shortened;
+                    } else {
+                        ok = in_all(got[i]);
+                    }
+                }
+                if (!ok && bad++ == 0) {
+                    first_bad = std::to_string(w) + " columns:";
+                    for (const std::string& g : got) first_bad += " [" + g + "]";
+                }
+            }
+            CHECK(bad == 0, what + ": whole items at every width from 60 to 200 columns" +
+                                (first_bad.empty() ? std::string() : " (first bad: " + first_bad + ")"));
+            CHECK(shortened > 0, what + ": at 60 columns items are left out, marked by \u2026");
+        }
+    }
+}
+
+// Every binding of the mode, with its whole description, must be readable at every layout size:
+// the help scrolls with the list keys when it does not fit, one row per Down, and stops at both
+// ends; Esc / ? reset it.
+void test_help_scrolling(tt::SessionState& s) {
+    std::printf("\n-- help overlay: every key readable at every layout size --\n");
+    const tui::SourceStatus st = status_for("attached", "/tt_help");
+    for (const bool replay : {true, false}) {
+        for (const Size& z : {Size{80, 24}, Size{60, 16}, Size{200, 60}}) {
+            const std::string what =
+                std::string(replay ? "replay" : "live") + " help at " + std::to_string(z.w) + "x" + std::to_string(z.h);
+            tui::ViewState v;
+            v.replay = replay;
+            v.help = true;
+            tui::Action a = tui::Action::None;
+            const HelpBox top = help_box(v, z.w, z.h);
+            CHECK(top.rows.size() >= 3 && top.width == (z.w >= 96 ? 92 : z.w) && top.height <= z.h - 2,
+                  what + ": a 92-column dialog, or the whole width below 96 columns, at most h - 2 rows (" +
+                      std::to_string(top.width) + "x" + std::to_string(top.height) + ")");
+            {
+                const ftxui::Screen frame = draw(tui::render_dashboard(s, v, st, z.w, z.h), z.w, z.h);
+                const HelpFrame hf = help_in_frame(frame);
+                CHECK(hf.found && hf.intact, what + ": in the dashboard every cell of the box's border is a plain "
+                                                    "rounded-border character (nothing merged into it)");
+                CHECK(z.w >= 96 || (hf.x0 == 0 && hf.x1 == z.w - 1),
+                      what + ": below 96 columns the box replaces the panel's side borders");
+                CHECK(has(line_of(frame, z.h - 1), "ATTACHED"), what + ": the status bar stays visible");
+            }
+            if (top.rows.size() < 3) continue;
+            const bool scrolls = has(top.rows.back(), "j/k PgUp/PgDn Home/End scroll");
+            CHECK(scrolls == (z.h < 40), what + (scrolls ? ": scrolls" : ": fits without scrolling"));
+            // Down one row at a time: each step brings exactly one new row in at the bottom.
+            const size_t body_end = scrolls ? top.rows.size() - 1 : top.rows.size();
+            std::vector<std::string> lines(top.rows.begin() + 1, top.rows.begin() + long(body_end));
+            HelpBox cur = top;
+            int steps = 0;
+            bool one_by_one = true;
+            while (scrolls && has(cur.rows.back(), "below") && steps < 200) {
+                const int before = v.help_scroll;
+                tui::handle_event(Event::ArrowDown, s, v, &a);
+                cur = help_box(v, z.w, z.h);
+                one_by_one = one_by_one && v.help_scroll == before + 1 && cur.rows.size() == top.rows.size();
+                lines.push_back(cur.rows[cur.rows.size() - 2]);
+                ++steps;
+            }
+            if (scrolls) {
+                CHECK(has(top.rows.back(), "below") && !has(top.rows.back(), "above"),
+                      what + ": the first page announces the rows below");
+                CHECK(one_by_one && steps > 0 && has(cur.rows.back(), "above") && !has(cur.rows.back(), "below"),
+                      what + ": Down scrolls one row at a time to the last row (" + std::to_string(steps) + " steps)");
+            }
+            std::string all;
+            for (const std::string& l : lines) all += l + " ";
+            all = squeeze(all);
+            bool every = true;
+            std::string_view group;
+            for (const auto& k : tui::key_bindings(replay)) {
+                every = every && has(all, squeeze(std::string(k.keys) + " " + std::string(k.action)));
+                if (k.where != group) {
+                    group = k.where;
+                    std::string head(group);
+                    for (char& ch : head) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+                    every = every && has(all, head);
+                }
+            }
+            CHECK(every && !has(all, "\u2026"),
+                  what + ": every binding of the mode and its whole description, wrapped, never cut");
+            if (!replay) {
+                bool none = true;
+                for (const auto& k : tui::replay_key_bindings()) none = none && !has(all, squeeze(k.action));
+                CHECK(none && !has(all, "REPLAY"), what + ": no replay key in the live help");
+            }
+            if (scrolls) {
+                const HelpBox end = cur;
+                tui::handle_event(Event::ArrowDown, s, v, &a);
+                CHECK(help_box(v, z.w, z.h).rows == end.rows, what + ": Down at the last row changes nothing");
+                tui::handle_event(Event::Home, s, v, &a);
+                CHECK(help_box(v, z.w, z.h).rows == top.rows, what + ": Home shows the first row again");
+                tui::handle_event(Event::End, s, v, &a);
+                CHECK(help_box(v, z.w, z.h).rows == end.rows, what + ": End shows the last row");
+                const int last = v.help_scroll;
+                tui::handle_event(Event::PageUp, s, v, &a);
+                (void)help_box(v, z.w, z.h);
+                CHECK(v.help_scroll == std::max(last - v.help_rows, 0), what + ": PgUp moves one page up");
+                tui::handle_event(Event::PageDown, s, v, &a);
+                CHECK(help_box(v, z.w, z.h).rows == end.rows, what + ": PgDn moves one page down");
+                tui::handle_event(Event::Character('k'), s, v, &a);
+                (void)help_box(v, z.w, z.h);
+                CHECK(v.help_scroll == last - 1, what + ": k moves one row up");
+                tui::handle_event(Event::Character('j'), s, v, &a);
+                CHECK(help_box(v, z.w, z.h).rows == end.rows, what + ": j moves one row down");
+            }
+            const tui::Panel focus = v.focus;
+            const bool zoom = v.zoom;
+            tui::handle_event(Event::Tab, s, v, &a);
+            tui::handle_event(Event::Character('f'), s, v, &a);
+            CHECK(v.help && v.focus == focus && v.zoom == zoom, what + ": the other keys do nothing while it is open");
+            const bool consumed = tui::handle_event(Event::Escape, s, v, &a);
+            CHECK(consumed && !v.help && v.help_scroll == 0, what + ": Esc closes it and resets its scroll");
+            tui::handle_event(Event::Character('?'), s, v, &a);
+            CHECK(v.help && help_box(v, z.w, z.h).rows == top.rows, what + ": ? opens it again at the first row");
+        }
+    }
+}
+
 // ---- replay keys, speed ladder and replay status (P3.2) -------------------------------------------
 void test_replay_keys(tt::SessionState& s) {
     std::printf("\n-- replay keys, speed ladder and replay status (P3.2) --\n");
@@ -1020,8 +1270,8 @@ void test_replay_keys(tt::SessionState& s) {
         const std::string small = text_of(draw(tui::render_dashboard(s, hv, st, 80, 24), 80, 24));
         bool first = true;
         for (const auto& k : tui::replay_key_bindings()) first = first && has(small, prefix(k.action));
-        CHECK(first && has(small, "more: enlarge the terminal"),
-              "at 80x24 the replay keys come first and the clipped rows are announced");
+        CHECK(first && has(small, "below") && has(small, "j/k PgUp/PgDn Home/End scroll"),
+              "at 80x24 the replay keys come first and the rows below are announced with the scroll keys");
     }
     {
         double v = 1.0;
@@ -2234,6 +2484,8 @@ int main(int argc, char** argv) {
     test_demo_session(demo_state, r, o);
     test_keys(demo_state);
     test_replay_keys(demo_state);
+    test_help_scrolling(demo_state);
+    test_hint_line_items(demo_state);
     test_hostile();
     test_determinism();
     test_live_binary(argc > 1 ? argv[1] : "");

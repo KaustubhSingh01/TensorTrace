@@ -350,7 +350,10 @@ Q='--model Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f16
 
 Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
 are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a tab strip.
-`?` shows this table inside the TUI.
+`?` shows this table inside the TUI; when it does not fit, `j` / `k`, `PgDn` / `PgUp` and
+`Home` / `End` scroll it.
+The line above the status bar lists the keys of the focused panel; on a narrow terminal it
+leaves out whole keys, marked `…`, and always keeps `? help · q quit`.
 
 | Key | Where | Action |
 |-----|-------|--------|
@@ -391,7 +394,7 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `src/core/perfetto.cpp` | Perfetto / Chrome Trace Event export: call trees rebuilt from completion order and depth, exact-nanosecond nesting, anomaly instants, latency counters, run metadata |
 | `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
-| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end, the command line (help, every argument error, `list` live / stale / JSON, `demo` in a pty on q / SIGTERM / SIGKILL, `demo --headless` recorded) |
+| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the help overlay at every size, the binary in a pty, `record` / `replay` end to end, the command line (help, every argument error, `list` live / stale / JSON, `demo` in a pty on q / SIGTERM / SIGKILL, `demo --headless` recorded) |
 | `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
 | `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
 | `tests/test_perfetto.cpp` | Perfetto export tests: every document against Perfetto's importer rules, exact layouts, clipping and orphans, anomaly verdicts equal to a `SessionState`'s, metadata, hostile input, the memory guard |

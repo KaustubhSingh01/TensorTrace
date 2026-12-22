@@ -4,6 +4,7 @@
 #include "tensortrace/tui.hpp"
 
 #include <ftxui/dom/elements.hpp>
+#include <ftxui/dom/node.hpp>
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/string.hpp>
 
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1022,7 +1024,7 @@ std::string hint_text(const SessionState& s, const ViewState& v) {
     case Panel::Topology: h += "j/k move \u00b7 Space fold \u00b7 Enter select \u00b7 +/- all"; break;
     case Panel::Stream: h += "j/k move \u00b7 PgUp/PgDn \u00b7 Home live \u00b7 Enter select"; break;
     case Panel::Attention: h += "[/] token"; break;
-    case Panel::Metrics: h += "Enter in other panels selects the layer shown here"; break;
+    case Panel::Metrics: h += "Enter in other panels picks the layer"; break;
     case Panel::Anomalies: h += "j/k move \u00b7 Enter jump to layer"; break;
     case Panel::Flame: h += "j/k move \u00b7 s scope \u00b7 Enter select"; break;
     }
@@ -1032,14 +1034,32 @@ std::string hint_text(const SessionState& s, const ViewState& v) {
     return h;
 }
 
+// Fits " a · b · c" into cols columns by leaving out whole items from the end; " · …" (" …"
+// when not even the first item fits) stands for the ones left out, so no key is ever shown cut.
+std::string fit_items(const std::string& body, int cols) {
+    if (display_width(body) <= cols) return body;
+    const std::string sep = " \u00b7 ";
+    const std::string more = sep + "\u2026";
+    std::string kept;
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        const size_t end = std::min(body.find(sep, pos), body.size());
+        std::string next = kept.empty() ? body.substr(pos, end - pos) : kept + sep + body.substr(pos, end - pos);
+        if (display_width(next) + display_width(more) > cols) break;
+        kept = std::move(next);
+        pos = end + sep.size();
+    }
+    return kept.empty() ? fit_width(" \u2026", cols) : kept + more;
+}
+
 Element hint_line(const SessionState& s, const ViewState& v, const SourceStatus& st, int w) {
     const bool flash = !v.flash.empty() && st.now_ns >= v.flash_ns && st.now_ns - v.flash_ns < 3'000'000'000ull;
     if (flash) return t(cell(" \u25b6 " + v.flash, w), th::warn) | bold | size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, 1);
-    // "? help · q quit" always stays visible; the panel hints are cut first.
+    // "? help · q quit" always stays visible; the panel hints give way first, whole items at a time.
     const std::string tail = " \u00b7 ? help \u00b7 q quit";
     const std::string body = " " + hint_text(s, v);
     const int room = w - display_width(tail);
-    const std::string line = room >= 8 ? fit_width(body, room) + tail : fit_width(" ? help \u00b7 q quit", w);
+    const std::string line = room >= 8 ? fit_items(body, room) + tail : fit_width(" ? help \u00b7 q quit", w);
     return t(cell(line, w), th::muted) | size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, 1);
 }
 
@@ -1114,30 +1134,111 @@ Element status_bar(const SessionState& s, const SourceStatus& st, int w) {
     return hbox(std::move(out)) | bgcolor(Color::RGB(12, 16, 26)) | size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, 1);
 }
 
-Element help_overlay(int w, int h, bool replay) {
-    const std::vector<KeyBinding> keys = key_bindings(replay);
-    const int bw = std::min(w - 2, 92);
-    const int bh = std::min(h - 2, int(keys.size()) + 4);
-    Elements rows;
-    rows.push_back(t(" Every key TensorTrace reacts to (Esc or ? closes)", th::muted));
-    const int kw = 22, ww = 26;
-    for (const KeyBinding& k : keys) {
-        rows.push_back(hbox({t(" " + cell(k.keys, kw), th::cyan) | bold, t(cell(k.action, std::max(0, bw - kw - ww - 4)), th::text),
-                             t(cell_right(k.where, ww), th::faint)}));
+// Draws its child, then clears the automerge flag of every cell it covers. FTXUI joins two
+// adjacent box-drawing cells only when both carry that flag (Screen::ApplyShader, after the
+// whole frame is drawn), so the help box's border never fuses with the panel borders under
+// and around it.
+class NoMerge : public Node {
+public:
+    explicit NoMerge(Element child) : Node(Elements{std::move(child)}) {}
+    void ComputeRequirement() override {
+        Node::ComputeRequirement();
+        requirement_ = children_[0]->requirement();
     }
-    const int fit = std::max(0, bh - 2); // inside the border
-    if (int(rows.size()) > fit && fit >= 2) {
-        const size_t hidden = rows.size() - size_t(fit - 1);
-        rows.resize(size_t(fit - 1));
-        rows.push_back(t(" \u2026 " + std::to_string(hidden) + " more: enlarge the terminal", th::faint));
+    void SetBox(Box box) override {
+        Node::SetBox(box);
+        children_[0]->SetBox(box);
     }
-    while (int(rows.size()) > fit) rows.pop_back();
-    return window(hbox({text(" "), text("HELP") | bold | color(th::title_focus), text(" ")}), vbox(std::move(rows))) |
-           color(th::border_focus) | bgcolor(Color::RGB(10, 14, 24)) | size(WIDTH, EQUAL, std::max(bw, 2)) |
-           size(HEIGHT, EQUAL, std::max(bh, 2)) | clear_under;
+    void Render(Screen& screen) override {
+        Node::Render(screen);
+        for (int y = box_.y_min; y <= box_.y_max; ++y) {
+            for (int x = box_.x_min; x <= box_.x_max; ++x) screen.PixelAt(x, y).automerge = false;
+        }
+    }
+};
+
+// Word-wraps s at its spaces into lines of at most cols cells; a word wider than a line is cut.
+std::vector<std::string> wrap_words(std::string_view s, int cols) {
+    cols = std::max(cols, 1);
+    std::vector<std::string> lines;
+    std::string line;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == ' ') {
+            ++i;
+            continue;
+        }
+        size_t j = s.find(' ', i);
+        if (j == std::string_view::npos) j = s.size();
+        std::string word = fit_width(s.substr(i, j - i), cols);
+        i = j;
+        if (line.empty()) {
+            line = std::move(word);
+        } else if (display_width(line) + 1 + display_width(word) <= cols) {
+            line += ' ';
+            line += word;
+        } else {
+            lines.push_back(std::move(line));
+            line = std::move(word);
+        }
+    }
+    lines.push_back(std::move(line));
+    return lines;
 }
 
 } // namespace
+
+Element render_help(ViewState& v, int width, int height) {
+    const std::vector<KeyBinding> keys = key_bindings(v.replay);
+    // The box, border included: a 92-column dialog from 96 columns on; on a narrower terminal
+    // the whole width, so it covers the panel's side borders instead of drawing a second
+    // border just inside them.
+    const int bw = width >= 96 ? 92 : std::max(width, 12);
+    const int inner = bw - 2;
+    int kw = 0;
+    for (const KeyBinding& k : keys) kw = std::max(kw, display_width(k.keys));
+    kw = std::min(kw + 2, inner / 2);          // the key column and its gap
+    const int aw = std::max(inner - 2 - kw, 4); // the description column
+    Elements lines;                            // the scrollable rows
+    std::string_view group;
+    for (const KeyBinding& k : keys) {
+        if (lines.empty() || k.where != group) {
+            group = k.where;
+            std::string head(group);
+            for (char& ch : head) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+            lines.push_back(t(" " + cell(head, inner - 1), th::violet) | bold);
+        }
+        const std::vector<std::string> wrapped = wrap_words(k.action, aw);
+        for (size_t i = 0; i < wrapped.size(); ++i) {
+            lines.push_back(hbox({t("  " + cell(i == 0 ? k.keys : std::string_view(), kw), th::cyan) | bold,
+                                  t(cell(wrapped[i], aw), th::text)}));
+        }
+    }
+    const int total = int(lines.size());
+    const int room = std::max(height - 5, 2); // rows inside a box of height - 2, under the header
+    const bool scrolls = total > room;
+    const int body = scrolls ? room - 1 : total; // when scrolling, the last row counts what is hidden
+    v.help_scroll = std::clamp(v.help_scroll, 0, total - body);
+    v.help_rows = body;
+    Elements rows;
+    rows.push_back(t(" " + cell("Every key TensorTrace reacts to \u00b7 Esc or ? closes", inner - 1), th::muted));
+    for (int i = 0; i < body; ++i) rows.push_back(lines[size_t(v.help_scroll + i)]);
+    if (scrolls) {
+        const int above = v.help_scroll;
+        const int below = total - v.help_scroll - body;
+        std::string more = " ";
+        if (above > 0) more += "\u25b2 " + std::to_string(above) + " above";
+        if (above > 0 && below > 0) more += " \u00b7 ";
+        if (below > 0) more += "\u25bc " + std::to_string(below) + " below";
+        more += " \u00b7 j/k PgUp/PgDn Home/End scroll";
+        rows.push_back(t(cell(more, inner), th::faint));
+    }
+    const int bh = int(rows.size()) + 2;
+    return std::make_shared<NoMerge>(
+        window(hbox({text(" "), text("HELP") | bold | color(th::title_focus), text(" ")}), vbox(std::move(rows))) |
+        color(th::border_focus) | bgcolor(Color::RGB(10, 14, 24)) | size(WIDTH, EQUAL, bw) |
+        size(HEIGHT, EQUAL, bh) | clear_under);
+}
 
 // "x1", "x4", "x1/8", "x1.5"; "max" for 0 (as fast as possible).
 std::string replay_speed_label(double speed) {
@@ -1381,7 +1482,7 @@ Element render_dashboard(SessionState& s, ViewState& v, const SourceStatus& st, 
     }
     Element page = vbox({body, hint_line(s, v, st, w), status_bar(s, st, w)}) | bgcolor(th::bg) |
                    size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, h);
-    if (v.help) page = dbox({page, help_overlay(w, h, v.replay) | center});
+    if (v.help) page = dbox({page, render_help(v, w, h) | center});
     return page;
 }
 

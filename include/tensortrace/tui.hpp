@@ -81,6 +81,8 @@ struct ViewState {
     uint64_t flash_ns = 0;
 
     int page_rows = 10; // rows of the focused list at the last render (paging keys)
+    int help_scroll = 0; // first scrollable help row shown (clamped by render_help)
+    int help_rows = 10;  // scrollable help rows shown at the last render (paging keys)
 };
 
 enum class Action : uint8_t {
@@ -124,6 +126,13 @@ ftxui::Element render_dashboard(SessionState& s, ViewState& v, const SourceStatu
 // One panel, framed, exactly width x height cells.
 ftxui::Element render_panel(Panel p, SessionState& s, ViewState& v, const SourceStatus& st, int width, int height,
                             bool focused);
+// The key reference (? overlay) for a width x height terminal: the bindings of the mode
+// (key_bindings(v.replay)) under a heading for each place they apply, every description
+// word-wrapped, never cut. When the rows do not fit, j / k, Down / Up, PgUp / PgDn and
+// Home / End scroll them (ViewState::help_scroll) and the last row counts the hidden rows.
+// A 92-column dialog from 96 columns on, else as wide as the terminal; at most height - 2
+// rows; its border never merges with the borders around it.
+ftxui::Element render_help(ViewState& v, int width, int height);
 
 // The attention tile the attention panel shows for this view (nullptr when there is none).
 struct AttnSelection {

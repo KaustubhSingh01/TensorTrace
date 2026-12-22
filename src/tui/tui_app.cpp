@@ -120,6 +120,9 @@ void flash(ViewState& v, std::string msg) {
 
 bool is_char(const Event& e, char c) { return e == Event::Character(c); }
 
+// End in the help overlay: past its last row; render_help() clamps it to the last page.
+constexpr int kHelpScrollEnd = 1 << 20;
+
 // Select a layer for METRICS (and ATTENTION when it has tiles).
 void select_layer(SessionState& s, ViewState& v, const std::string& name, std::optional<uint64_t> token) {
     v.selected_layer = name;
@@ -352,9 +355,26 @@ bool handle_event(const Event& e, SessionState& s, ViewState& v, Action* action)
     *action = Action::None;
     if (e == Event::Custom || e.is_mouse() || e.is_cursor_reporting()) return false;
 
-    if (v.help) { // the overlay keeps the keyboard until it is closed
-        if (is_char(e, '?') || e == Event::Escape) v.help = false;
-        else if (is_char(e, 'q') || is_char(e, 'Q')) *action = Action::Quit;
+    if (v.help) { // the overlay keeps the keyboard until it is closed; the list keys scroll it
+        const int page = std::max(v.help_rows, 1);
+        if (is_char(e, '?') || e == Event::Escape) {
+            v.help = false;
+            v.help_scroll = 0;
+        } else if (is_char(e, 'q') || is_char(e, 'Q')) {
+            *action = Action::Quit;
+        } else if (is_char(e, 'j') || e == Event::ArrowDown) {
+            v.help_scroll += 1; // render_help() stops it at the last page
+        } else if (is_char(e, 'k') || e == Event::ArrowUp) {
+            v.help_scroll = std::max(v.help_scroll - 1, 0);
+        } else if (e == Event::PageDown) {
+            v.help_scroll += page;
+        } else if (e == Event::PageUp) {
+            v.help_scroll = std::max(v.help_scroll - page, 0);
+        } else if (e == Event::Home) {
+            v.help_scroll = 0;
+        } else if (e == Event::End) {
+            v.help_scroll = kHelpScrollEnd;
+        }
         return true;
     }
     if (is_char(e, 'q') || is_char(e, 'Q')) {
@@ -363,6 +383,7 @@ bool handle_event(const Event& e, SessionState& s, ViewState& v, Action* action)
     }
     if (is_char(e, '?')) {
         v.help = true;
+        v.help_scroll = 0;
         return true;
     }
     if (e == Event::Tab || e == Event::TabReverse) {
