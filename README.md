@@ -61,11 +61,24 @@ install_ggml_hook(ctx);
 ./build/release/bin/tensortrace
 ```
 
-### From Python
+### From Python (PyTorch)
 
-The v1 `scripts/torch_hook.py` shim wrote its own copy of the wire format and was removed in
-v2. Python producers call `libtensortrace_hook.so` through the verified ctypes binding
-`python/tensortrace/_ffi.py`; the PyTorch tracer is built on top of it in Phase 2.
+```python
+from tensortrace.torch_hook import trace_session
+
+with trace_session(model, mode="fast") as tracer:   # or mode="deep"
+    model.generate(**inputs, max_new_tokens=32)
+print(tracer.summary())
+```
+
+Fast mode hooks the transformer blocks, the norms and `lm_head`. On CUDA it times every
+hooked call with CUDA events, and on CPU with `perf_counter_ns`. Each output is sampled with
+a deterministic stride (at most 65,536 values, no RNG, never a full-size copy). All statistics
+for a step are computed together on the device, with one device-to-host copy and one stream
+sync per step. Deep mode also hooks the attention and MLP modules and publishes activation
+sketches. Every hook is removed when the `with` block exits, even if the block or the model
+raises. Python publishes only through `libtensortrace_hook.so` via the verified ctypes
+binding `python/tensortrace/_ffi.py`, and has no copy of the wire format.
 
 ## TUI controls
 
@@ -106,6 +119,7 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 | `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty |
 | `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
+| `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
 ## Architecture

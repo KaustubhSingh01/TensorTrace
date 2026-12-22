@@ -21,10 +21,10 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 from conftest import REPO, ring_name
+from ringdump import Dump, dump_ring, from_bits, parse_events, read_packets, shm_path
 from tensortrace import _ffi as F
 
 pytestmark = pytest.mark.skipif(
@@ -344,37 +344,6 @@ class Recorder:
 # --------------------------------------------------------------------------------------------
 # Reading back with the C++ ShmReader
 # --------------------------------------------------------------------------------------------
-@dataclass
-class Dump:
-    returncode: int
-    events: list[dict]
-    packets: list[dict]
-    stderr: str
-
-    @property
-    def summary(self) -> dict:
-        return self.events[-1]
-
-
-def parse_events(stdout: str) -> list[dict]:
-    return [json.loads(line) for line in stdout.splitlines() if line.strip()]
-
-
-def read_packets(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-
-def dump_ring(exe: Path, name: str, out: Path, timeout_ms: int = 10000) -> Dump:
-    proc = subprocess.run(
-        [str(exe), "--name", name, "--out", str(out), "--until", "caught-up"]
-        + ["--timeout-ms", str(timeout_ms)],
-        capture_output=True,
-        text=True,
-        timeout=timeout_ms / 1000 + 30,
-    )
-    return Dump(proc.returncode, parse_events(proc.stdout), read_packets(out), proc.stderr)
-
-
 def assert_packet(got: dict, exp: Expected, packet_id: int, epoch: int) -> None:
     assert set(got) == set(ZERO_FIELDS) | PER_PACKET, "dump fields changed: update the test"
     assert got["packet_id"] == packet_id
@@ -401,14 +370,6 @@ def assert_clean(dump: Dump, read: int, dropped: int = 0) -> None:
     assert s["event"] == "done"
     assert (s["read"], s["dropped"], s["corrupt"], s["sanitized"]) == (read, dropped, 0, 0), s
     assert len(dump.packets) == read
-
-
-def from_bits(bits: int) -> float:
-    return ctypes.c_float.from_buffer(ctypes.c_uint32(bits)).value
-
-
-def shm_path(name: str) -> Path:
-    return Path("/dev/shm") / name.lstrip("/")
 
 
 def tile(rows: int, cols: int, *, causal: bool, sharpness: float = 1.0) -> list[float]:
