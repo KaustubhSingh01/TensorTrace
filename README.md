@@ -79,7 +79,7 @@ ttrc_ggml_step_end(tr);
 ```python
 from tensortrace.torch_hook import trace_session
 
-with trace_session(model, mode="fast") as tracer:   # or mode="deep"
+with trace_session(model, mode="fast") as tracer:  # or mode="deep"
     model.generate(**inputs, max_new_tokens=32)
 print(tracer.summary())
 ```
