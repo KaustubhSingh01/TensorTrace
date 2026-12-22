@@ -327,7 +327,7 @@ def test_fast_mode_round_trips_through_the_cpp_reader(tiny, ffi, ring_dump_exe, 
         ffi, ring_dump_exe, tmp_path, tiny, lambda: generate(tiny, 4)
     )
     assert torch.equal(plain, traced), "tracing must not change the model's output"
-    assert tracer.timing == "perf_counter" and tracer.steps == 4 and tracer.errors == []
+    assert tracer.timing == "cpu_clock" and tracer.steps == 4 and tracer.errors == []
 
     meta = packets[0]
     assert meta["packet_type"] == F.PKT_SESSION_META
@@ -335,13 +335,15 @@ def test_fast_mode_round_trips_through_the_cpp_reader(tiny, ffi, ring_dump_exe, 
     assert meta["layer_index"] == LAYERS and meta["device_kind"] == F.DEV_CPU
     manifest = manifest_of(meta)
     assert manifest["producer"] == "tensortrace.torch_hook" and manifest["mode"] == "fast"
-    assert manifest["timing"] == "perf_counter" and manifest["max_samples"] == 65536
+    assert manifest["timing_source"] == "cpu_clock" and manifest["max_samples"] == 65536
+    assert manifest["backend"] == "pytorch"
     assert manifest["hooked_modules"] == 3 * LAYERS + 2 and manifest["sketch_values"] == 0
 
     tbs = by_type(packets, F.PKT_TOKEN_BOUNDARY)
     assert [t["token_index"] for t in tbs] == [0, 1, 2, 3]
     assert [t["phase"] for t in tbs] == [F.PHASE_PREFILL] + [F.PHASE_DECODE] * 3
     assert [t["sample_count"] for t in tbs] == [len(PROMPT[0]), 1, 1, 1]
+    assert [t["stats_valid"] for t in tbs] == [0] * 4, "CPU-clock steps are not GPU timed"
     assert (
         by_type(packets, F.PKT_ACTIVATION_SKETCH) == [] and by_type(packets, F.PKT_ATTN_HEAD) == []
     )
@@ -401,6 +403,15 @@ def test_batched_statistics_equal_ttrc_compute_stats(ffi):
         g["nan_count"], g["inf_count"] = int(g["nan_count"]), int(g["inf_count"])
         g["stats_valid"] = F.STATS_EXTRAS if g["kurtosis_valid"] else 0
         assert_stats_like_c(g, want, f"row {i}")
+
+
+def test_statistics_rows_are_reduced_per_width_class():
+    # a decode step of a 0.5B model: norms / blocks of 896 values, lm_head of ~50k
+    order, classes = TH.stats_layout([896, 896, 50646, 896, 5, 300])
+    assert order == [4, 5, 0, 1, 3, 2]  # classes 256, 512, 1024, 65536
+    assert classes == [(0, 1, 5), (1, 1, 300), (2, 3, 896), (5, 1, 50646)]
+    assert TH.stats_layout([256, 1]) == ([0, 1], [(0, 2, 256)])
+    assert TH.stats_layout([]) == ([], [])
 
 
 class _Emit(nn.Module):
@@ -564,6 +575,68 @@ def test_deep_mode_publishes_attention_and_mlp_stats_and_sketches(
             assert sk["data"] == flat[:: sk["aux_u64"]][:256].tolist()
 
 
+def strict_json(line: str):
+    """``json.loads`` that rejects NaN / Infinity, which RFC 8259 does not allow."""
+
+    def reject(name: str):
+        raise ValueError(f"non-RFC 8259 constant {name} in {line[:120]}")
+
+    return json.loads(line, parse_constant=reject)
+
+
+def test_injected_nan_exports_valid_jsonl(tiny, ffi, ring_dump_exe, tmp_path):
+    """NaN injected into one activation spreads through the model; the ring carries NaN
+    statistics, attention metrics, tiles and sketch values, and the production JSONL export
+    (``tt::jsonl_header_line`` / ``tt::packet_to_json``) stays strict JSON: null for NaN."""
+
+    def poison(module, args, output):
+        out = output.clone()
+        out[..., ::5] = math.nan
+        return out
+
+    handle = tiny.model.layers[0].post_attention_layernorm.register_forward_hook(poison)
+    name = ring_name("nan")
+    ffi.session_open(4096, name)
+    try:
+        with TH.trace_session(tiny, "deep", lib=ffi, strict=True) as tracer:
+            with torch.no_grad():
+                tiny(torch.tensor(PROMPT))
+    finally:
+        handle.remove()
+    export = tmp_path / "export.jsonl"
+    dump = dump_ring(ring_dump_exe, name, tmp_path / "nan.jsonl", jsonl=export)
+    assert dump.returncode == 0 and dump.summary["read"] == tracer.packets, dump.events
+    assert ffi.session_close()
+
+    lines = export.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 + tracer.packets
+    records = [strict_json(line) for line in lines]  # every line: one strict JSON object
+    header, packets = records[0], records[1:]
+    assert (header["type"], header["format"]) == ("header", "tensortrace-jsonl")
+    manifest = header["manifest"]
+    assert manifest["model_id"] == "tensortrace/synthetic-tiny-qwen2-2L"
+    assert (manifest["backend"], manifest["timing_source"]) == ("pytorch", "cpu_clock")
+    assert manifest["producer_manifest"]["mode"] == "deep" and manifest["session"] == name
+
+    def layer(kind: str, layer_name: str) -> dict:
+        return next(p for p in packets if p["type"] == kind and p["layer"] == layer_name)
+
+    norm = layer("layer_stats", "model.layers.0.post_attention_layernorm")
+    assert 0 < norm["stats"]["nan_count"] < norm["stats"]["sample_count"]
+    assert "nan" in norm["anomalies"] and norm["stats"]["mean"] is not None
+    mlp = layer("layer_stats", "model.layers.1.mlp")  # downstream of the NaN: all NaN
+    assert mlp["stats"]["nan_count"] == mlp["stats"]["sample_count"] > 0
+    assert all(mlp["stats"][k] is None for k in ("mean", "std", "rms", "min", "max", "abs_max"))
+    attn = layer("layer_stats", "model.layers.1.self_attn")
+    assert attn["attn_metrics"] == {"entropy": None, "max": None, "sink_mass": None}
+    head = layer("attn_head", "model.layers.1.self_attn")
+    assert head["attn"]["rows"] == head["attn"]["cols"] == len(PROMPT[0])
+    assert None in head["attn"]["tile"][0]
+    sketch = layer("activation_sketch", "model.layers.1.mlp")
+    assert sketch["sketch"]["nan_count"] == sketch["sketch"]["count"] > 0
+    assert set(sketch["sketch"]["values"]) == {None}
+
+
 def test_attention_downsampling_matches_the_c_rule():
     gen = torch.Generator().manual_seed(11)
     for q_len, k_len in ((1, 33), (1, 100), (40, 40), (33, 77), (64, 32), (5, 7)):
@@ -671,11 +744,13 @@ def test_cuda_fast_mode_one_copy_and_one_sync_per_step(ffi, ring_dump_exe, tmp_p
         ffi, ring_dump_exe, tmp_path, model, lambda: generate(model, 6, device="cuda")
     )
     assert torch.equal(plain, traced)
-    assert tracer.timing == "cuda_event" and tracer.steps == 6
+    assert tracer.timing == "cuda_events" and tracer.steps == 6
     assert tracer.syncs == tracer.d2h_copies == len(syncs) == 6, "one sync + one copy per step"
     meta = packets[0]
     assert meta["tag"] == "bf16" and meta["device_kind"] == F.DEV_CUDA
-    assert manifest_of(meta)["timing"] == "cuda_event"
+    assert manifest_of(meta)["timing_source"] == "cuda_events"
+    tbs = by_type(packets, F.PKT_TOKEN_BOUNDARY)
+    assert [t["stats_valid"] for t in tbs] == [F.STATS_GPU_TIMED] * 6, "step latency: CUDA events"
     for layers in steps_of(packets):
         assert [p["name"] for p in layers] == [n for n, _, _ in expected_frames()]
         root = layers[-1]

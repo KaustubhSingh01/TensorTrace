@@ -592,9 +592,23 @@ void test_session_and_publish() {
     CHECK(p.packet_type == TTRC_PKT_TOKEN_BOUNDARY && p.token_index == 11 && p.inclusive_ns >= 2000000 &&
               p.sample_count == 1,
           "TokenBoundary latency >= 2 ms");
+    CHECK(p.stats_valid == 0, "a CPU-timed TokenBoundary is not GPU_TIMED");
     ttrc_end_token(12, TTRC_PHASE_PREFILL, 37, 12345);
     ring.last(p);
     CHECK(p.inclusive_ns == 12345 && p.phase == TTRC_PHASE_PREFILL && p.sample_count == 37, "override_ns honoured");
+    CHECK(p.stats_valid == 0, "override_ns alone does not claim device timing");
+    CHECK(ttrc_end_token_ex(13, TTRC_PHASE_DECODE, 1, 4321, TTRC_STATS_GPU_TIMED) == TTRC_OK,
+          "end_token_ex publishes");
+    ring.last(p);
+    CHECK(p.packet_type == TTRC_PKT_TOKEN_BOUNDARY && p.token_index == 13 && p.inclusive_ns == 4321 &&
+              p.stats_valid == TTRC_STATS_GPU_TIMED,
+          "a device-timed TokenBoundary is flagged GPU_TIMED");
+    CHECK(ttrc_end_token_ex(14, TTRC_PHASE_DECODE, 1, 0, TTRC_STATS_GPU_TIMED) == TTRC_E_INVAL,
+          "GPU_TIMED without a device time rejected");
+    CHECK(ttrc_end_token_ex(14, TTRC_PHASE_DECODE, 1, 5, TTRC_STATS_BASIC) == TTRC_E_INVAL,
+          "stats bits other than GPU_TIMED rejected");
+    ring.last(p);
+    CHECK(p.token_index == 13, "rejected boundaries publish nothing");
 
     std::printf("\n[timing stack (inclusive / exclusive)]\n");
     ttrc_layer_begin("model.layers.0");

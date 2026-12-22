@@ -64,7 +64,7 @@ import threading
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -268,6 +268,24 @@ def sketch_layout(count: int, values: int) -> tuple[int, int]:
     return step, -(-count // step)
 
 
+def stats_layout(counts: Sequence[int]) -> tuple[list[int], list[tuple[int, int, int]]]:
+    """Groups sample rows by width class (the next power of two >= the count, at least 256)
+    so that each class is reduced at its own width instead of the widest row's: a decode step
+    of a 0.5B model has 73 rows of 896 values and one ``lm_head`` row of ~50k. Returns
+    ``(order, classes)``: the rows in class order (stable), and ``(start, n, width)`` per class
+    (a slice of ``order``; width = the largest count in the class)."""
+    groups: dict[int, list[int]] = {}
+    for row, count in enumerate(counts):
+        groups.setdefault(1 << max(8, (count - 1).bit_length()), []).append(row)
+    order: list[int] = []
+    classes: list[tuple[int, int, int]] = []
+    for key in sorted(groups):
+        members = groups[key]
+        classes.append((len(order), len(members), max(counts[r] for r in members)))
+        order.extend(members)
+    return order, classes
+
+
 # --------------------------------------------------------------------------------------------
 # Attention (deep mode)
 # --------------------------------------------------------------------------------------------
@@ -389,6 +407,7 @@ class _Step:
         "aborted",
         "stream",
         "attn",
+        "stat_pos",
     )
 
     def __init__(self, phase: int, n_tokens: int, stream: object | None) -> None:
@@ -401,6 +420,7 @@ class _Step:
         self.aborted = False
         self.stream = stream
         self.attn: list[tuple[_Record, torch.Tensor]] = []  # flat float32 parts, see _attention
+        self.stat_pos: list[int] = []  # row -> its row in the statistics part (class order)
 
 
 class _Lane(threading.local):
@@ -490,6 +510,7 @@ class Tracer:
         max_heads: int = DEFAULT_MAX_HEADS,
         model_id: str | None = None,
         seed: int = 0,
+        manifest: Mapping[str, object] | None = None,
         strict: bool = False,
     ) -> None:
         if not isinstance(model, nn.Module):
@@ -503,6 +524,8 @@ class Tracer:
             raise ValueError(f"sketch_values must be in [1, {F.DATA_ELEMS}]")
         if not 0 <= max_heads <= 0xFFFF:
             raise ValueError("max_heads must be in [0, 65535]")
+        if manifest is not None and not all(isinstance(k, str) for k in manifest):
+            raise TypeError("manifest must map str keys to JSON values")
         self.model = model
         self.mode = mode
         self.strict = strict
@@ -516,6 +539,7 @@ class Tracer:
         self._max_heads = int(max_heads)
         self._model_id = model_id
         self._seed = int(seed)
+        self._manifest_extra = dict(manifest or {})
 
         self._handles: list[object] = []
         self._lane = _Lane()
@@ -534,8 +558,8 @@ class Tracer:
 
         #: Names of the hooked modules (the model itself is always timed as the step frame).
         self.hooked: list[str] = []
-        #: "cuda_event" or "perf_counter"
-        self.timing = "perf_counter"
+        #: "cuda_events" or "cpu_clock" (``time.perf_counter_ns``)
+        self.timing = "cpu_clock"
         self.steps = 0
         self.aborted_steps = 0
         self.packets = 0
@@ -562,7 +586,7 @@ class Tracer:
                 "tensortrace: the model spans several devices; CUDA event timing is off and "
                 "steps are timed on the host",
             )
-        self.timing = "cuda_event" if self._cuda_timing else "perf_counter"
+        self.timing = "cuda_events" if self._cuda_timing else "cpu_clock"
         dev_kind, dev_index = _device_code(device)
         self._defaults = (_DTYPE_CODES.get(dtype, F.DTYPE_OTHER), dev_kind, dev_index)
         try:
@@ -665,9 +689,10 @@ class Tracer:
             n_layers = sum(1 for name in self.hooked if is_block(name))
         manifest: dict[str, object] = {
             "producer": "tensortrace.torch_hook",
+            "backend": "pytorch",
             "version": __version__,
             "mode": self.mode,
-            "timing": self.timing,
+            "timing_source": self.timing,
             "max_samples": self._max_samples,
             "sketch_values": self._sketch_values,
             "hooked_modules": len(self.hooked),
@@ -680,6 +705,8 @@ class Tracer:
             manifest["attn_implementation"] = getattr(config, "_attn_implementation", None)
         if self._device.type == "cuda":
             manifest["device_name"] = torch.cuda.get_device_name(self._device)
+        for key, value in self._manifest_extra.items():  # the tracer's own entries win
+            manifest.setdefault(key, value)
         dev_kind, _ = _device_code(self._device)
         self._lib.publish_session_meta(  # type: ignore[union-attr]
             str(model_id).replace("\0", "?"),
@@ -943,11 +970,25 @@ class Tracer:
         if rows:
             buf = lane.buf
             assert buf is not None and lane.columns is not None
-            counts = self._counts(lane, step.counts, buf.device)
-            samples = buf[:rows, : max(step.counts)]
-            parts.append(batched_stats(samples, counts, self._eps, lane.columns).reshape(-1))
+            order, classes = stats_layout(step.counts)
+            # one non-blocking upload: the counts in row order, then the class order
+            uploaded = self._counts(lane, step.counts + order, buf.device)
+            counts, perm = uploaded[:rows], uploaded[rows:]
+            step.stat_pos = [0] * rows
+            for pos, row in enumerate(order):
+                step.stat_pos[row] = pos
+            for start, n, width in classes:
+                if n == rows:  # one class: rows already in order
+                    samples, cls_counts = buf[:rows, :width], counts
+                else:
+                    index = perm[start : start + n]
+                    samples = buf[:rows, :width].index_select(0, index)
+                    cls_counts = counts.index_select(0, index)
+                stats = batched_stats(samples, cls_counts, self._eps, lane.columns)
+                parts.append(stats.reshape(-1))
             sketch_base = rows * N_STATS
             if self._sketch_values:
+                samples = buf[:rows, : max(step.counts)]  # a view; the gather reads k per row
                 parts.append(sketch_gather(samples, counts, self._sketch_values).reshape(-1))
         offset = sum(p.numel() for p in parts)
         for rec, part in step.attn:
@@ -1004,7 +1045,8 @@ class Tracer:
                 s.depth = rec.depth
                 valid = timed
                 if rec.row >= 0:
-                    v = host[rec.row * N_STATS : (rec.row + 1) * N_STATS]
+                    pos = step.stat_pos[rec.row]
+                    v = host[pos * N_STATS : (pos + 1) * N_STATS]
                     s.sample_count, s.nan_count, s.inf_count = int(v[0]), int(v[1]), int(v[2])
                     s.mean, s.stddev, s.rms = v[4], v[5], v[6]
                     s.min_val, s.max_val, s.abs_max, s.sparsity = v[7], v[8], v[9], v[10]
@@ -1031,7 +1073,15 @@ class Tracer:
                         numel=rec.numel,
                     )
             n_tokens = step.n_tokens if step.n_tokens > 0 else 1
-            self._call(True, lib.end_token, token, step.phase, n_tokens, max(1, root.incl))
+            self._call(
+                True,
+                lib.end_token,
+                token,
+                step.phase,
+                n_tokens,
+                max(1, root.incl),
+                gpu_timed=step.stream is not None,  # root.incl from CUDA events
+            )
 
     def _publish_attention(
         self,

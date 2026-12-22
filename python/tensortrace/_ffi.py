@@ -347,6 +347,7 @@ _PROTOTYPES: dict[str, tuple[object, tuple[object, ...]]] = {
     "ttrc_publish_session_meta": (ctypes.c_int, (ctypes.POINTER(SessionMeta),)),
     "ttrc_begin_token": (ctypes.c_int, (_u64, _u32)),
     "ttrc_end_token": (ctypes.c_int, (_u64, _u32, _u32, _u64)),
+    "ttrc_end_token_ex": (ctypes.c_int, (_u64, _u32, _u32, _u64, _u32)),
     "ttrc_layer_begin": (ctypes.c_int, (ctypes.c_char_p,)),
     "ttrc_layer_end": (ctypes.c_int, (ctypes.c_char_p, ctypes.POINTER(LayerStats))),
     "ttrc_timing_depth": (_u32, ()),
@@ -793,16 +794,25 @@ class Library:
         self._check(rc, "ttrc_begin_token")
 
     def end_token(
-        self, token_index: int, phase: int, n_tokens: int = 1, override_ns: int = 0
+        self,
+        token_index: int,
+        phase: int,
+        n_tokens: int = 1,
+        override_ns: int = 0,
+        *,
+        gpu_timed: bool = False,
     ) -> None:
-        """Publishes a TokenBoundary; its latency is end - begin, or ``override_ns`` if > 0."""
-        rc = self._dll.ttrc_end_token(
+        """Publishes a TokenBoundary; its latency is end - begin, or ``override_ns`` if > 0.
+        ``gpu_timed``: ``override_ns`` was measured on the device (``TTRC_STATS_GPU_TIMED``;
+        the library then requires ``override_ns`` > 0)."""
+        rc = self._dll.ttrc_end_token_ex(
             _u64v(token_index, "token_index"),
             _u32v(phase, "phase"),
             _u32v(n_tokens, "n_tokens"),
             _u64v(override_ns, "override_ns"),
+            STATS_GPU_TIMED if gpu_timed else 0,
         )
-        self._check(rc, "ttrc_end_token")
+        self._check(rc, "ttrc_end_token_ex")
 
     # ---- CPU timing stack ----------------------------------------------------------------------
     def layer_begin(self, name: str | bytes) -> None:

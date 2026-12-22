@@ -74,8 +74,8 @@ print(tracer.summary())
 Fast mode hooks the transformer blocks, the norms and `lm_head`. On CUDA it times every
 hooked call with CUDA events, and on CPU with `perf_counter_ns`. Each output is sampled with
 a deterministic stride (at most 65,536 values, no RNG, never a full-size copy). All statistics
-for a step are computed together on the device, with one device-to-host copy and one stream
-sync per step. Deep mode also hooks the attention and MLP modules and publishes activation
+for a step are computed on the device in a few batched reductions (one per output-size class),
+with one device-to-host copy and one stream sync per step. Deep mode also hooks the attention and MLP modules and publishes activation
 sketches. For a model loaded with `attn_implementation="eager"` it captures the real
 `[batch, heads, queries, keys]` attention of prefill and decode steps. Per head, the entropy, the
 largest weight and the sink mass are computed exactly on the device. The first `max_heads` heads
@@ -84,6 +84,33 @@ SDPA or FlashAttention model returns no weights: it gets a single warning and no
 Every hook is removed when the `with` block exits, even if the block or the model
 raises. Python publishes only through `libtensortrace_hook.so` via the verified ctypes
 binding `python/tensortrace/_ffi.py`, and has no copy of the wire format.
+
+### Tracing a Hugging Face model from the command line
+
+Installing the package into the venv (`uv pip install -e .`) adds `tensortrace-py`, also
+available as `python -m tensortrace`. `run-hf` loads a model, traces one `generate()` call
+into a ring and prints the generated text:
+
+```bash
+# a Hugging Face id or a local directory (no model is built in); deep mode loads it with
+# eager attention so the real attention weights can be captured
+tensortrace-py run-hf --model Qwen/Qwen2.5-0.5B-Instruct --mode deep --max-new-tokens 16 \
+    --prompt "Explain attention in two sentences." --session /tt_qwen
+
+# offline: the seeded synthetic tiny Qwen2 model; --hold keeps the ring open afterwards
+tensortrace-py run-hf --synthetic-tiny --device cpu --mode deep --session /tt_tiny --hold 60
+
+# in a second terminal, while it runs:
+./build/release/bin/tensortrace --session /tt_tiny
+```
+
+Deep mode refuses a prompt longer than `--max-prompt-tokens` (default 128) instead of
+truncating it. `--local-files-only` and `--revision` run a downloaded snapshot offline, and
+`--json` prints a summary on stdout (tokens/s, steps, packets, syncs, device-to-host copies).
+The session manifest records the backend, dtype, device, timing source, seed and a hash of the
+prompt's token ids, not the prompt text. Exit codes: 0 done, 1 the model failed to load or
+tracing failed, 2 bad arguments, 130 / 143 / 129 after SIGINT / SIGTERM / SIGHUP; hooks are
+removed and the ring is closed on each of these paths.
 
 ## TUI controls
 
@@ -125,6 +152,8 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 | `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
+| `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring |
+| `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
 ## Architecture

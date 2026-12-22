@@ -274,10 +274,15 @@ TTRC_API int ttrc_publish_session_meta(const ttrc_session_meta* meta);
 
 /* Token boundaries: begin records the start time and makes (token_index, phase) current;
  * end publishes a TokenBoundary packet whose inclusive_ns is end - begin, or override_ns when
- * non-zero (e.g. device-measured). n_tokens = tokens processed in the step (prefill: prompt). */
+ * non-zero (e.g. device-measured). n_tokens = tokens processed in the step (prefill: prompt).
+ * end_token_ex also sets the packet's stats_valid: TTRC_STATS_GPU_TIMED says override_ns was
+ * measured on the device (it must then be non-zero); any other bit is TTRC_E_INVAL.
+ * ttrc_end_token(t, p, n, o) == ttrc_end_token_ex(t, p, n, o, 0). */
 TTRC_API int ttrc_begin_token(uint64_t token_index, uint32_t phase);
 TTRC_API int ttrc_end_token(uint64_t token_index, uint32_t phase, uint32_t n_tokens,
                             uint64_t override_ns);
+TTRC_API int ttrc_end_token_ex(uint64_t token_index, uint32_t phase, uint32_t n_tokens,
+                               uint64_t override_ns, uint32_t stats_valid);
 
 /* Thread-local CPU timing stack: begin pushes a frame; end pops the matching frame, fills
  * inclusive_ns / exclusive_ns / depth into a copy of *stats (NULL: timing only) and publishes

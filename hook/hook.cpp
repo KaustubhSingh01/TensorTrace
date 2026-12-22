@@ -802,6 +802,14 @@ int ttrc_begin_token(uint64_t token_index, uint32_t phase) {
 }
 
 int ttrc_end_token(uint64_t token_index, uint32_t phase, uint32_t n_tokens, uint64_t override_ns) {
+    return ttrc_end_token_ex(token_index, phase, n_tokens, override_ns, 0);
+}
+
+int ttrc_end_token_ex(uint64_t token_index, uint32_t phase, uint32_t n_tokens, uint64_t override_ns,
+                      uint32_t stats_valid) {
+    if ((stats_valid & ~TTRC_STATS_GPU_TIMED) != 0) return TTRC_E_INVAL;
+    // a device-timed boundary carries its device time; end - begin would be a CPU interval
+    if ((stats_valid & TTRC_STATS_GPU_TIMED) != 0 && override_ns == 0) return TTRC_E_INVAL;
     if (detached()) return TTRC_E_DETACHED;
     PacketPayload p{};
     stamp(p, tt::PacketType::TokenBoundary);
@@ -813,6 +821,7 @@ int ttrc_end_token(uint64_t token_index, uint32_t phase, uint32_t n_tokens, uint
     p.inclusive_ns = override_ns != 0 ? override_ns
                                       : (begin != 0 && p.t_mono_ns >= begin ? p.t_mono_ns - begin : 0);
     p.sample_count = n_tokens;
+    p.stats_valid = stats_valid;
     return publish(p);
 }
 

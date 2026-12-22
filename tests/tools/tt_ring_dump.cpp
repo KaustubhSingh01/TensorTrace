@@ -6,11 +6,14 @@
 // [index, bits] pairs of its non-zero words. The Python side never parses the wire format.
 //
 // Usage: tt_ring_dump --name /tt_x --out FILE [--until caught-up|closed] [--timeout-ms N]
-//                     [--from-tail] [--wait-stdin]
+//                     [--from-tail] [--wait-stdin] [--jsonl FILE]
 //   caught-up  stop once every committed packet was read (the producer is idle)
 //   closed     stop once the producer closed the ring and it was drained
 //   --wait-stdin  after attaching, read one line from stdin before draining further (lets a
 //                 test overrun the ring deterministically while the reader is attached)
+//   --jsonl FILE  also write the production JSONL export of the packets read (header line
+//                 with the run manifest merged from SessionMeta packets, then
+//                 tt::packet_to_json per packet), as the TUI's export does
 // stdout: {"event":"attached",...} when attached, {"event":"done"|"timeout",...} at the end.
 // Exit status: 0 done, 2 usage error, 3 timeout, 4 output error.
 #include "tensortrace/exporters.hpp"
@@ -163,14 +166,39 @@ std::string stats_json(const char* event, const tt::ShmReader& r) {
 
 int usage() {
     std::fprintf(stderr, "usage: tt_ring_dump --name /tt_x --out FILE [--until caught-up|closed] "
-                         "[--timeout-ms N] [--from-tail] [--wait-stdin]\n");
+                         "[--timeout-ms N] [--from-tail] [--wait-stdin] [--jsonl FILE]\n");
     return 2;
+}
+
+uint64_t realtime_ns() noexcept {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return uint64_t(ts.tv_sec) * 1'000'000'000ull + uint64_t(ts.tv_nsec);
+}
+
+// The production JSONL export of `packets` (header first, so it is written at the end).
+bool write_jsonl(const std::string& path, const std::string& session, const std::vector<std::string>& lines,
+                 tt::RunManifest manifest) {
+    std::string err;
+    tt::FileWriter f(tt::open_export_file(path, true, &err));
+    if (!f.is_open()) {
+        std::fprintf(stderr, "tt_ring_dump: %s\n", err.c_str());
+        return false;
+    }
+    manifest.session = session;
+    f.write_line(tt::jsonl_header_line(manifest, realtime_ns()));
+    for (const std::string& line : lines) f.write_line(line);
+    if (!f.close()) {
+        std::fprintf(stderr, "tt_ring_dump: writing %s: %s\n", path.c_str(), f.error().c_str());
+        return false;
+    }
+    return true;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string name, out_path, until = "caught-up";
+    std::string name, out_path, jsonl_path, until = "caught-up";
     uint64_t timeout_ms = 10000;
     bool from_tail = false;
     bool wait_stdin = false;
@@ -200,6 +228,10 @@ int main(int argc, char** argv) {
             from_tail = true;
         } else if (a == "--wait-stdin") {
             wait_stdin = true;
+        } else if (a == "--jsonl") {
+            const char* v = value();
+            if (v == nullptr) return usage();
+            jsonl_path = v;
         } else {
             return usage();
         }
@@ -222,12 +254,20 @@ int main(int argc, char** argv) {
 
     const uint64_t deadline = tt::monotonic_ns() + timeout_ms * 1'000'000ull;
     std::vector<tt::PacketPayload> batch;
+    std::vector<std::string> jsonl;
+    tt::RunManifest manifest;
     bool announced = false;
     const char* event = "done";
     for (;;) {
         batch.clear();
         const size_t n = reader.poll(batch, 4096);
-        for (const tt::PacketPayload& p : batch) out.write_line(packet_line(p));
+        for (const tt::PacketPayload& p : batch) {
+            out.write_line(packet_line(p));
+            if (!jsonl_path.empty()) {
+                tt::manifest_merge_session_meta(manifest, p);
+                jsonl.push_back(tt::packet_to_json(p));
+            }
+        }
         if (!announced && reader.generation() >= 1) {
             std::printf("%s\n", stats_json("attached", reader).c_str());
             std::fflush(stdout);
@@ -258,6 +298,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "tt_ring_dump: writing %s: %s\n", out_path.c_str(), out.error().c_str());
         return 4;
     }
+    if (!jsonl_path.empty() && !write_jsonl(jsonl_path, reader.session_name(), jsonl, manifest)) return 4;
     std::printf("%s\n", stats_json(event, reader).c_str());
     std::fflush(stdout);
     return std::strcmp(event, "done") == 0 ? 0 : 3;

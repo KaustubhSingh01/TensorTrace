@@ -48,10 +48,15 @@ def read_packets(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def dump_ring(exe: Path, name: str, out: Path, timeout_ms: int = 10000) -> Dump:
+def dump_ring(
+    exe: Path, name: str, out: Path, timeout_ms: int = 10000, jsonl: Path | None = None
+) -> Dump:
+    """Reads ring ``name`` until caught up. With ``jsonl``, also writes the production JSONL
+    export of the packets there (``tt_ring_dump --jsonl``)."""
+    extra = ["--jsonl", str(jsonl)] if jsonl is not None else []
     proc = subprocess.run(
         [str(exe), "--name", name, "--out", str(out), "--until", "caught-up"]
-        + ["--timeout-ms", str(timeout_ms)],
+        + ["--timeout-ms", str(timeout_ms), *extra],
         capture_output=True,
         text=True,
         timeout=timeout_ms / 1000 + 30,

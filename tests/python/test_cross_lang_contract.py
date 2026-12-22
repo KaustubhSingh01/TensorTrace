@@ -322,9 +322,18 @@ class Recorder:
         self.begin_mono = (m0, time.monotonic_ns())
         self.cur = (token, phase if phase <= F.PHASE_DECODE else F.PHASE_UNKNOWN)
 
-    def end_token(self, token: int, phase: int, n_tokens: int = 1, override_ns: int = 0) -> None:
+    def end_token(
+        self,
+        token: int,
+        phase: int,
+        n_tokens: int = 1,
+        override_ns: int = 0,
+        *,
+        gpu_timed: bool = False,
+    ) -> None:
         f, _ = self._base("token")
         f["packet_type"] = F.PKT_TOKEN_BOUNDARY
+        f["stats_valid"] = F.STATS_GPU_TIMED if gpu_timed else 0
         f["layer_index"] = -1
         f["token_index"] = self._token(token)
         f["phase"] = self._phase(phase)
@@ -337,7 +346,9 @@ class Recorder:
             b0, b1 = self.begin_mono
             inclusive = (b0, b1)
         self._publish(
-            lambda: self.lib.end_token(token, phase, n_tokens, override_ns), f, inclusive=inclusive
+            lambda: self.lib.end_token(token, phase, n_tokens, override_ns, gpu_timed=gpu_timed),
+            f,
+            inclusive=inclusive,
         )
 
 
@@ -432,7 +443,7 @@ def test_binding_mirrors_every_struct_field_constant_and_function(ffi):
     assert params == settable, "layer_stats() can set every ttrc_layer_stats field"
     functions = set(re.findall(r"TTRC_API\s+[\w\s\*]+?\b(ttrc_\w+)\s*\(", text))
     assert functions == set(F._PROTOTYPES), "every exported C function has a ctypes prototype"
-    assert len(functions) == 25
+    assert len(functions) == 26  # 25 + ttrc_end_token_ex (P2.3)
 
 
 def test_sparsity_eps_and_classifier_live_only_in_the_c_library(ffi):
@@ -558,6 +569,7 @@ def test_every_packet_type_round_trips_bit_exact(producer, ring_dump_exe, tmp_pa
     rec.sketch("model.layers.0.mlp.down_proj", [], stride=1, numel=0)
     rec.layer("model.norm", phase=F.PHASE_DECODE, token_index=7, layer_kind=F.KIND_NORM)
     rec.end_token(7, F.PHASE_DECODE)  # measured latency
+    rec.end_token(8, F.PHASE_DECODE, override_ns=55_555, gpu_timed=True)  # device-measured
 
     dump = dump_ring(ring_dump_exe, name, tmp_path / "types.jsonl")
     assert_clean(dump, read=len(rec.expected))
@@ -955,6 +967,9 @@ def test_invalid_arguments_raise_before_or_inside_the_library(producer):
         lib.publish_layer("x", sample_count=1 << 32)
     with pytest.raises(ValueError, match="outside"):
         lib.end_token(-1, F.PHASE_DECODE)
+    with pytest.raises(F.TensorTraceError) as err:  # a device-timed step needs its device time
+        lib.end_token(3, F.PHASE_DECODE, gpu_timed=True)
+    assert err.value.code == F.E_INVAL
     assert not lib.session_is_open(), "argument errors never reach the library"
 
 
