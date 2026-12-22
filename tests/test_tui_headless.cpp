@@ -1181,11 +1181,16 @@ int exit_code(const Child& c) {
     return -2;
 }
 
-// The last "tok N" the status bar printed, or -1.
-long last_token(const std::string& out) {
-    const size_t at = out.rfind("tok ");
-    if (at == std::string::npos) return -1;
-    size_t i = at + 4;
+// The status bar's token counter ("│ tok N ") of the newest frame received in full, or -1.
+// The pty stream can end inside a frame that is still arriving: its body holds other "tok"
+// text (STREAM "· 64 tok", METRICS "last 16 tok", FLAME "16 tok") and its counter may be cut
+// mid-number, so only a number that ends inside the stream, after the status bar's own label,
+// counts.
+const std::string kTokenLabel = "\u2502 tok ";
+
+// The counter after the label at `at`, or -1 when no digits follow or they reach the end.
+long counter_at(const std::string& out, size_t at) {
+    size_t i = at + kTokenLabel.size();
     long v = 0;
     bool digits = false;
     while (i < out.size() && out[i] >= '0' && out[i] <= '9') {
@@ -1193,7 +1198,38 @@ long last_token(const std::string& out) {
         digits = true;
         ++i;
     }
-    return digits ? v : -1;
+    return digits && i < out.size() ? v : -1;
+}
+
+long last_token(const std::string& out) {
+    for (size_t at = out.rfind(kTokenLabel); at != std::string::npos;
+         at = at == 0 ? std::string::npos : out.rfind(kTokenLabel, at - 1)) {
+        const long v = counter_at(out, at);
+        if (v >= 0) return v;
+    }
+    return -1;
+}
+
+// When the stream ends inside a frame, the bytes around its newest "tok " (for the log);
+// empty when the newest "tok " is a complete status bar counter.
+std::string partial_frame_note(const std::string& out) {
+    const size_t raw = out.rfind("tok ");
+    const size_t bar = out.rfind(kTokenLabel);
+    if (raw == std::string::npos) return "";
+    if (bar != std::string::npos && raw == bar + kTokenLabel.size() - 4 && counter_at(out, bar) >= 0) return "";
+    std::string ctx;
+    for (size_t i = raw >= 24 ? raw - 24 : 0; i < out.size() && i < raw + 16; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(out[i]);
+        if (ch >= 0x20 && ch < 0x7f) {
+            ctx += char(ch);
+        } else {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\x%02x", ch);
+            ctx += b;
+        }
+    }
+    if (raw + 16 >= out.size()) ctx += "<end of stream>";
+    return ctx;
 }
 
 // Sanitizer builds report to the child's stderr, i.e. into the terminal stream.
@@ -1297,6 +1333,10 @@ void test_live_binary(const std::string& bin) {
             const uint64_t bytes1 = c.total;
             wait_for(&c, [] { return false; }, 1500); // no input at all
             const long t2 = last_token(c.tail);
+            const std::string partial = partial_frame_note(c.tail);
+            if (!partial.empty()) {
+                std::printf("    note: the stream ended inside a frame, newest \"tok\" text: %s\n", partial.c_str());
+            }
             CHECK(c.total > bytes1 && t1 >= 0 && t2 > t1,
                   "redraws without input while packets arrive (H1): tok " + std::to_string(t1) + " -> " + std::to_string(t2));
             const std::string frame = c.tail.substr(c.tail.size() > 200000 ? c.tail.size() - 200000 : 0);
@@ -1393,7 +1433,14 @@ int main(int argc, char** argv) {
     test_empty_session();
 
     const tt::demo::DemoOptions o = demo_options();
-    tt::SessionState demo_state(tui::view_limits());
+    // At speed 0 the layer times are the hook's own overhead plus scheduler noise, not simulated
+    // time, so the adaptive latency check stays off here (test_anomaly covers it with fixed
+    // times). Every adaptive value check runs with the TUI's thresholds, so the exact anomaly
+    // count in test_demo_session also proves zero adaptive false positives on the demo's normal
+    // variance and drift.
+    tt::SessionLimits demo_limits = tui::view_limits();
+    demo_limits.anomaly.checks &= ~uint32_t(TTRC_ANOM_LATENCY_SPIKE);
+    tt::SessionState demo_state(demo_limits);
     const DemoResult r = run_demo(o, &demo_state);
     test_demo_session(demo_state, r, o);
     test_keys(demo_state);

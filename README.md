@@ -19,7 +19,7 @@ Hook into llama.cpp or any PyTorch/HuggingFace model and watch every layer execu
 ║   2  ▒   ▒   █   ░   ░   ░   ░   ░                                                       ║
 ╚══════════════════════════════════════════════════════════════════════════════════════════╝
 ╔══ RUNTIME METRICS ═════════════╗╔══ ANOMALY LEDGER ══════════════════════════════════════╗
-║ Layer   : layers.1.self_attn   ║║ ⚠ 21:14:02.114  Outlier Max > 6.0  layers.5.self_attn ║
+║ Layer   : layers.1.self_attn   ║║ ⚠ 21:14:02.114  OUTLIER |x| ×12.1  layers.5.self_attn ║
 ║ Shape   : [1, 8, 4096]         ║║ ✖ 21:14:02.891  CUDA OOM Fallback  layers.7.mlp       ║
 ║ Sparsity: ████████░░░░  57%    ║╚════════════════════════════════════════════════════════╝
 ║ Latency : 1.214 ms  ✓          ║
@@ -184,7 +184,7 @@ Model process (llama.cpp or PyTorch)
               ▼
         hook.cpp  (libtensortrace_hook.so)
           ├── layer_begin()  → record start timestamp
-          └── layer_end()    → compute stats, detect anomaly, publish packet
+          └── layer_end()    → compute stats (NaN / Inf counts), publish packet
                 │
                 ▼
          /dev/shm/tensortrace   (POSIX shared memory)
@@ -201,13 +201,26 @@ Model process (llama.cpp or PyTorch)
 
 ## Anomaly detection
 
-| Condition | Flag | What it means |
-|-----------|------|---------------|
-| `isnan(mean or max)` | `NaNDetected` | Corrupted weights or bad input propagated through softmax |
-| `isinf(max or min)` | `InfDetected` | Overflow in attention logits before scaling |
-| `max > 6.0` | `OutlierMax` | Activation clipping risk, possible bad quantisation step |
-| `min < -6.0` | `OutlierMin` | Same on the negative side |
-| Non-embedding layer on CPU | `OOMFallback` | VRAM exhausted — layer fell back to host memory |
+The producer reports what it measured; the consumer (the TUI, and every command that analyses
+packets) judges each layer against its own recent behaviour, separately for prefill and decode
+(`include/tensortrace/anomaly.hpp`). There is no fixed global threshold.
+
+| Flag | Fires when | Options |
+|------|------------|---------|
+| `NAN` / `INF` | the packet counted NaN / Inf values | always on |
+| `ABSMAX_Z` (OUTLIER) | robust z of log \|x\|max ≥ 6 against the layer's baseline, and \|x\|max ≥ 2× that baseline | `--anomaly-z`, `--absmax-ratio` |
+| `LATENCY_SPIKE` | robust z of log time ≥ 6 and time ≥ 5× the baseline (exclusive time when measured) | `--latency-ratio` |
+| `ATTN_ENTROPY_COLLAPSE` | entropy z ≤ −6 and entropy ≤ 0.5× the baseline (per head for AttnHead packets) | `--entropy-ratio` |
+| `ATTN_SINK` | sink-mass z ≥ 6 and the mass on key 0 ≥ 0.5 | `--sink-mass` |
+| `RMS_DRIFT` | the mean rms of the last W tokens differs from the W tokens before by ≥ 25 % and ≥ 4 standard errors; one alarm per crossing | `--rms-drift`, `--drift-z`, `--drift-window` |
+| `SPARSITY_SHIFT` | the same for the mean sparsity, change ≥ 0.15 | `--sparsity-shift` |
+| `OOM_FALLBACK`, `QUANT_ERROR` | only when a producer sets them explicitly; never inferred | — |
+
+Each series learns for 8 samples (`--anomaly-warmup`), then keeps an EWMA centre (α 0.1,
+`--anomaly-alpha`) and a robust scale of 1.4826 × the median absolute deviation of its last 32
+residuals. A spike is learned clamped to the z band, so it cannot poison the baseline; four
+consecutive out-of-band samples are a new level, which the series then learns. `--anomaly-checks`
+selects the checks (`all`, `none`, or a list such as `absmax,sink`).
 
 ## GitHub setup
 

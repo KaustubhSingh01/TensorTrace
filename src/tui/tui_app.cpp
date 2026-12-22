@@ -417,8 +417,9 @@ struct Export {
 };
 
 struct Live {
+    explicit Live(const SessionLimits& limits) : state(limits) {}
     std::mutex mu; // guards everything below
-    SessionState state{view_limits()};
+    SessionState state;
     ViewState view;
     SourceStatus status;
     Export jsonl, csv;
@@ -594,7 +595,7 @@ int run_live(const TuiOptions& o) {
     ro.name = o.session;
     ro.from_tail = o.from_tail;
     ShmReader reader(ro);
-    Live L;
+    Live L(live_limits(o));
     L.status.session = o.session;
     g_signal.store(0);
 

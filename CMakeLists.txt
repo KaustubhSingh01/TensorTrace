@@ -116,6 +116,7 @@ tensortrace_set_warnings(tensortrace_hook)
 add_library(tensortrace_core STATIC
   src/core/ring_reader.cpp
   src/core/exporters.cpp
+  src/core/anomaly.cpp
   src/core/session_state.cpp)
 target_include_directories(tensortrace_core PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -244,6 +245,13 @@ target_link_libraries(test_session_and_export PRIVATE tensortrace_core)
 set_target_properties(test_session_and_export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_session_and_export)
 tensortrace_add_test(test_session_and_export test_session_and_export)
+
+# Adaptive anomaly detector: robust-baseline math, spikes, drift, zero false positives.
+add_executable(test_anomaly tests/test_anomaly.cpp)
+target_link_libraries(test_anomaly PRIVATE tensortrace_core)
+set_target_properties(test_anomaly PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_anomaly)
+tensortrace_add_test(test_anomaly test_anomaly)
 
 # Offscreen rendering of all six panels + key handling + the live binary in a pseudo-terminal.
 add_executable(test_tui_headless tests/test_tui_headless.cpp)

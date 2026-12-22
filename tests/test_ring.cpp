@@ -1,7 +1,9 @@
 // Ring transport tests. Part 1 ports every v1 check to protocol v2 with the same intent and
-// message (the buggy OOMFallback assertion was replaced in P0.3, audit H4). Part 2 (P1.2)
+// message (the buggy OOMFallback assertion was replaced in P0.3, audit H4; the fixed |x| > 6.0
+// outlier rule became the adaptive detector's check in P3.1, audit M4). Part 2 (P1.2)
 // covers the ShmReader: sanitizing, multi-threaded bursts, lap/drop accounting, clean close,
 // crash + takeover (epoch / inode flip), hostile segments and live corruption fuzzing.
+#include "tensortrace/anomaly.hpp"
 #include "tensortrace/c_api.h"
 #include "tensortrace/protocol.hpp"
 #include "tensortrace/reader.hpp"
@@ -159,20 +161,34 @@ static bool v1_port_checks() {
         CHECK(tt::ttrc_attn_at(ap, 0, 0) > 0.8f, "attn[0][0] near 0.9");
     }
 
-    // v1 fixed |x| > 6.0 rule (audit M4), kept as an interim guard in ttrc_layer_end until the
-    // adaptive detector replaces it in P3.1.
+    // v1 checked a fixed |x| > 6.0 rule inside the hook (audit M4). P3.1 replaces that rule with
+    // the adaptive per-(layer, phase) detector: the producer reports what it measured and the
+    // consumer judges it against the layer's own baseline. The check keeps its intent: after a
+    // normal baseline, the 9.0 activation in layers.2.mlp is flagged OutlierMax (ABSMAX_Z); the
+    // baseline itself is not, and the hook sets no outlier bit on its own any more.
+    for (int i = 0; i < 12; ++i) emit("layers.2.mlp", 0.0f, 0.90f + 0.01f * float(i % 3), -0.1f, false);
     emit("layers.2.mlp", 0.0f, 9.0f, -0.1f, false);
     const uint64_t wh2 = ring.write_head();
-    bool found_outlier = false;
+    tt::AnomalyDetector detector; // default thresholds, as the TUI uses them
+    int mlp_packets = 0, baseline_flagged = 0;
+    bool found_outlier = false, producer_flagged = false;
     tt::PacketPayload p{};
     for (uint64_t i = ring.oldest(); i < wh2; i++) {
-        if (ring.read(i, p) && tt::layer_name_of(p) == "layers.2.mlp" &&
-            (p.anomaly_mask & TTRC_ANOM_ABSMAX_Z)) {
-            found_outlier = true;
-            break;
+        if (!ring.read(i, p)) continue;
+        const uint32_t bits = detector.observe(p);
+        if (tt::layer_name_of(p) != "layers.2.mlp") continue;
+        ++mlp_packets;
+        if ((p.anomaly_mask & TTRC_ANOM_ABSMAX_Z) != 0) producer_flagged = true;
+        if (p.abs_max > 6.0f) {
+            found_outlier = (bits & TTRC_ANOM_ABSMAX_Z) != 0;
+        } else if ((bits & TTRC_ANOM_ABSMAX_Z) != 0) {
+            ++baseline_flagged;
         }
     }
-    CHECK(found_outlier, "OutlierMax flagged when max > 6.0");
+    CHECK(mlp_packets == 13, "12 baseline packets and one spike of layers.2.mlp in the ring");
+    CHECK(found_outlier, "OutlierMax flagged for a 9.0 spike over a 0.9 baseline (adaptive ABSMAX_Z, M4)");
+    CHECK(baseline_flagged == 0, "no OutlierMax on the baseline packets");
+    CHECK(!producer_flagged, "the hook applies no fixed |x| > 6.0 rule any more (M4)");
 
     emit("layers.2.norm", 0.5f, 1.0f, -1.0f, false, /*cuda=*/false);
     const uint64_t wh3 = ring.write_head();

@@ -790,6 +790,10 @@ Element panel_metrics(SessionState& s, ViewState& v, int w, int h, bool focused)
                                       t("   nan " + std::to_string(ms->nan_count) + "  inf " + std::to_string(ms->inf_count),
                                         bad ? th::bad : th::muted)})});
         }
+        if (ms->kurt_calls > 0) {
+            lines.push_back({4, hbox({t(" kurtosis ", th::muted), t(num(ms->kurtosis, 3), th::text),
+                                      t(" excess", th::faint)})});
+        }
         if ((ms->stats_valid & TTRC_STATS_ATTN_METRICS) != 0) {
             lines.push_back({3, hbox({t(" attention H ", th::muted), t(num(ms->attn_entropy, 3), th::text),
                                       t("  max ", th::muted), t(num(ms->attn_max, 3), th::text), t("  sink ", th::muted),
@@ -798,14 +802,51 @@ Element panel_metrics(SessionState& s, ViewState& v, int w, int h, bool focused)
         lines.push_back({2, hbox({t(" latency  incl ", th::muted), t(duration_or_dash(ms->inclusive_ns), th::text),
                                   t("  flame ", th::muted), t(duration_or_dash(ms->flame_ns), th::text)})});
     }
+    // The adaptive detector's view of this layer (newest phase): robust z of the newest sample
+    // against the baseline it expects.
+    const SeriesState* ss = ms != nullptr ? s.detector().series(l->name, ms->phase, -1) : nullptr;
+    if (ss != nullptr) {
+        const AnomalyConfig& cfg = s.limits().anomaly;
+        auto zcell = [&](const char* label, const RobustBaseline::Score& sc, const std::string& expected) {
+            const bool hot = std::fabs(sc.z) >= cfg.z;
+            return hbox({t(label, th::muted), t(signed_num(sc.z, 1), hot ? th::warn : th::text),
+                         t(" ~" + expected + "  ", th::faint)});
+        };
+        Elements row{t(" adaptive ", th::muted)};
+        if (ss->last_absmax.ready) {
+            row.push_back(zcell("|x|mx z", ss->last_absmax, num(std::exp(ss->last_absmax.center), 3)));
+        }
+        if (ss->last_latency.ready) {
+            row.push_back(zcell("time z", ss->last_latency,
+                                format_duration_ns(uint64_t(std::max(0.0, std::exp(ss->last_latency.center))))));
+        }
+        if (row.size() == 1) {
+            const uint64_t n = std::max(ss->absmax.samples(), ss->latency.samples());
+            row.push_back(t("learning " + std::to_string(std::min<uint64_t>(n, cfg.warmup)) + "/" +
+                                std::to_string(cfg.warmup) + " samples",
+                            th::faint));
+        }
+        lines.push_back({5, hbox(std::move(row))});
+        if (ss->last_entropy.ready || ss->last_sink.ready) {
+            Elements arow{t(" adaptive ", th::muted)};
+            if (ss->last_entropy.ready) arow.push_back(zcell("H z", ss->last_entropy, num(ss->last_entropy.center, 3)));
+            if (ss->last_sink.ready) arow.push_back(zcell("sink z", ss->last_sink, num(ss->last_sink.center, 3)));
+            lines.push_back({6, hbox(std::move(arow))});
+        }
+    }
     // Rolling drift: [t-W+1, t] against [t-2W+1, t-W] of the newest phase.
     const LayerDrift d = s.layer_drift(*l);
     const size_t W = s.limits().window_tokens;
     if (d.valid) {
-        lines.push_back({4, t(" drift W=" + std::to_string(W) + "  t" + std::to_string(d.current.first_token) + "-" +
-                                  std::to_string(d.current.last_token) + " vs t" + std::to_string(d.previous.first_token) +
-                                  "-" + std::to_string(d.previous.last_token),
-                              th::cyan)});
+        std::string latched; // drift alarms that have not re-armed yet
+        if (ss != nullptr && !ss->rms_armed) latched += " \u25b2 RMS-DRIFT";
+        if (ss != nullptr && !ss->sparsity_armed) latched += " \u25b2 SPARSITY";
+        lines.push_back({4, hbox({t(" drift W=" + std::to_string(W) + "  t" + std::to_string(d.current.first_token) + "-" +
+                                        std::to_string(d.current.last_token) + " vs t" +
+                                        std::to_string(d.previous.first_token) + "-" +
+                                        std::to_string(d.previous.last_token),
+                                    th::cyan),
+                                  t(latched, th::warn) | bold})});
         lines.push_back({4, hbox({text(" "), delta("rms", d.rms_delta, 4), delta("|x|max", d.abs_max_delta, 3)})});
         lines.push_back({5, hbox({text(" "), delta("sparsity", d.sparsity_delta, 4), delta("latency", d.latency_ratio, 2, true)})});
     } else {
@@ -835,6 +876,36 @@ Element panel_metrics(SessionState& s, ViewState& v, int w, int h, bool focused)
 }
 
 // ---- ANOMALIES -----------------------------------------------------------------------------
+// The anomaly's most telling number: counts for NaN / Inf, else the adaptive finding (value and
+// its ratio to the baseline, or the change of a drift window), else the producer's figures.
+std::string anomaly_detail(const AnomalyEvent& e) {
+    auto ratio = [](double value, double base) {
+        if (!(base > 0.0) || !std::isfinite(value / base)) return std::string();
+        const double r = value / base;
+        return " \u00d7" + num(r, r >= 100.0 ? 0 : 1);
+    };
+    if ((e.mask & TTRC_ANOM_NAN) != 0) return "nan " + std::to_string(e.nan_count);
+    if ((e.mask & TTRC_ANOM_INF) != 0) return "inf " + std::to_string(e.inf_count);
+    switch (e.finding) {
+    case TTRC_ANOM_ABSMAX_Z: return "|x| " + num(e.value, 2) + ratio(e.value, e.expected);
+    case TTRC_ANOM_LATENCY_SPIKE:
+        return format_duration_ns(uint64_t(std::max(0.0, e.value))) + ratio(e.value, e.expected);
+    case TTRC_ANOM_ATTN_ENTROPY_COLLAPSE: return "H " + num(e.value, 2) + " (" + num(e.expected, 2) + ")";
+    case TTRC_ANOM_ATTN_SINK: return "sink " + num(e.value, 2) + " (" + num(e.expected, 2) + ")";
+    case TTRC_ANOM_RMS_DRIFT: {
+        if (!(std::fabs(e.expected) > 0.0)) return "rms " + num(e.value, 3);
+        char b[32];
+        std::snprintf(b, sizeof b, "rms %+.0f%%", 100.0 * (e.value - e.expected) / std::fabs(e.expected));
+        return b;
+    }
+    case TTRC_ANOM_SPARSITY_SHIFT: return "sparsity " + signed_num(e.value - e.expected, 2);
+    default: break;
+    }
+    if ((e.mask & TTRC_ANOM_LATENCY_SPIKE) != 0) return duration_or_dash(e.inclusive_ns);
+    if ((e.mask & (TTRC_ANOM_ATTN_SINK | TTRC_ANOM_ATTN_ENTROPY_COLLAPSE)) != 0) return "H " + num(e.attn_entropy, 3);
+    return "|x| " + num(e.abs_max, 3);
+}
+
 Element panel_anomalies(SessionState& s, ViewState& v, int w, int h, bool focused) {
     const auto& an = s.anomalies();
     const int inner = std::max(0, w - 2);
@@ -846,19 +917,14 @@ Element panel_anomalies(SessionState& s, ViewState& v, int w, int h, bool focuse
     Elements out;
     if (n == 0) out.push_back(t(" \u2713 no anomalies", th::good));
     const bool show_time = inner >= 64;
-    const int w_codes = 12, w_tok = 6, w_detail = 14;
+    const int w_codes = 12, w_tok = 6, w_detail = 16;
     int fixed = 1 + 2 + w_tok + 1 + w_codes + 1 + 1 + w_detail;
     if (show_time) fixed += 13;
     const int w_layer = std::max(4, inner - fixed);
     for (int r = 0; r < rows && v.anomaly_scroll + r < n; ++r) {
         const int i = v.anomaly_scroll + r;
         const AnomalyEvent& e = an[size_t(n - 1 - i)];
-        std::string detail;
-        if (e.mask & TTRC_ANOM_NAN) detail = "nan " + std::to_string(e.nan_count);
-        else if (e.mask & TTRC_ANOM_INF) detail = "inf " + std::to_string(e.inf_count);
-        else if (e.mask & TTRC_ANOM_LATENCY_SPIKE) detail = duration_or_dash(e.inclusive_ns);
-        else if (e.mask & (TTRC_ANOM_ATTN_SINK | TTRC_ANOM_ATTN_ENTROPY_COLLAPSE)) detail = "H " + num(e.attn_entropy, 3);
-        else detail = "|x| " + num(e.abs_max, 3);
+        const std::string detail = anomaly_detail(e);
         Elements row;
         row.push_back(text(" "));
         row.push_back(text(std::string(severity_glyph(e.mask)) + " ") | color(severity_color(e.mask)));
@@ -1068,6 +1134,13 @@ std::string_view panel_title(Panel p) noexcept {
 SessionLimits view_limits() noexcept {
     SessionLimits l;
     l.prefill_keep_tiles = 512; // e.g. 32 layers x 16 heads, or 128 layers x 4
+    return l;
+}
+
+SessionLimits live_limits(const TuiOptions& o) noexcept {
+    SessionLimits l = view_limits();
+    l.anomaly = o.anomaly;
+    l.window_tokens = o.drift_window;
     return l;
 }
 

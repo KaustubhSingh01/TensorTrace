@@ -953,6 +953,23 @@ void test_session_window() {
     CHECK(std::isnan(t.last_sample(*t.find_layer("shared.proj"))->abs_max) &&
               t.find_layer("shared.proj")->cum_abs_max.nonfinite == 1,
           "a NaN stays visible in the token sample and is counted, not averaged, cumulatively");
+
+    // Excess kurtosis is averaged over the calls that carried it (TTRC_STATS_EXTRAS) only.
+    const float kurt[] = {1.0f, 9.0f, 3.0f};
+    const bool extras[] = {true, false, true};
+    for (int i = 0; i < 3; ++i) {
+        tt::PacketPayload p = g.base(TTRC_PKT_LAYER_STATS, 4, TTRC_PHASE_DECODE);
+        std::snprintf(p.layer_name, sizeof p.layer_name, "shared.proj");
+        p.stats_valid = TTRC_STATS_BASIC | (extras[i] ? TTRC_STATS_EXTRAS : 0u);
+        p.kurtosis = kurt[i];
+        p.rms = 1.0f;
+        p.abs_max = 1.0f;
+        t.ingest(p, p.t_mono_ns);
+    }
+    const tt::MetricSample* ks = t.last_sample(*t.find_layer("shared.proj"));
+    CHECK(ks != nullptr && ks->token_index == 4 && ks->calls == 3 && ks->kurt_calls == 2 &&
+              std::fabs(ks->kurtosis - 2.0f) < 1e-6f,
+          "excess kurtosis averaged over the 2 of 3 calls that carried it");
 }
 
 void test_session_attention() {

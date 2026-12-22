@@ -38,22 +38,6 @@ bool has_tile(const PacketPayload& p) noexcept {
 } // namespace
 
 // =========================================================================================
-void RunningStats::add(double x) noexcept {
-    if (!std::isfinite(x)) {
-        ++nonfinite;
-        return;
-    }
-    ++n;
-    const double d = x - mean;
-    mean += d / double(n);
-    m2 += d * (x - mean);
-    if (x < min) min = x;
-    if (x > max) max = x;
-}
-
-double RunningStats::stddev() const noexcept { return std::sqrt(variance()); }
-
-// =========================================================================================
 void CompareState::begin() noexcept {
     a_.reset();
     b_.reset();
@@ -91,7 +75,8 @@ void CompareState::toggle() noexcept {
 }
 
 // =========================================================================================
-SessionState::SessionState(SessionLimits limits) : limits_(limits) {
+SessionState::SessionState(SessionLimits limits) : limits_(limits), detector_(limits.anomaly) {
+    limits_.anomaly = detector_.config(); // the thresholds actually in use (clamped to their ranges)
     limits_.stream_capacity = std::max<size_t>(limits_.stream_capacity, 1);
     limits_.anomaly_capacity = std::max<size_t>(limits_.anomaly_capacity, 1);
     limits_.token_capacity = std::max<size_t>(limits_.token_capacity, 1);
@@ -143,19 +128,46 @@ void SessionState::ingest(const PacketPayload& p, uint64_t arrival_mono_ns) {
         if (stream_[0].packet_id >= stream_[1].packet_id) --stream_inversions_;
         stream_.pop_front();
     }
+    // The stored copy carries the producer's bits plus the detector's verdict, so the stream,
+    // the layer summary, the attention tiles and the anomaly log all see one mask. (A deque keeps
+    // references to the remaining elements valid across push_back / pop_front.)
+    PacketPayload& q = stream_.back();
+    AnomalyFinding finding;
+    uint32_t detected = detector_.observe(q, &finding);
+    q.anomaly_mask |= detected;
 
-    switch (p.packet_type) {
+    int32_t li = -1;
+    switch (q.packet_type) {
     case TTRC_PKT_SESSION_META:
-        manifest_merge_session_meta(manifest_, p);
+        manifest_merge_session_meta(manifest_, q);
         has_meta_ = true;
         break;
-    case TTRC_PKT_TOKEN_BOUNDARY: ingest_token(p); break;
+    case TTRC_PKT_TOKEN_BOUNDARY: ingest_token(q); break;
     case TTRC_PKT_LAYER_STATS:
     case TTRC_PKT_ATTN_HEAD:
-    case TTRC_PKT_ACTIVATION_SKETCH: ingest_layer(p); break;
+    case TTRC_PKT_ACTIVATION_SKETCH: li = ingest_layer(q); break;
     default: break;
     }
-    if ((p.anomaly_mask & TTRC_ANOM_ALL_MASK) != 0) record_anomaly(p);
+    if (li >= 0 && q.packet_type == TTRC_PKT_LAYER_STATS) {
+        // Drift over the rolling windows that now include this packet's token.
+        LayerSummary& l = layers_[size_t(li)];
+        AnomalyFinding df;
+        const uint32_t drift = detector_.observe_drift(l.name, q.phase, layer_drift(l), limits_.window_tokens, &df);
+        if (drift != 0) {
+            q.anomaly_mask |= drift;
+            detected |= drift;
+            if (!l.recent.empty()) l.recent.back().anomaly_mask |= drift;
+            if (finding.bit == 0 || df.score > finding.score) finding = df;
+        }
+    }
+    const uint32_t mask = q.anomaly_mask & TTRC_ANOM_ALL_MASK;
+    if (mask == 0) return;
+    if (li >= 0) {
+        LayerSummary& l = layers_[size_t(li)];
+        l.anomaly_mask_any |= mask;
+        ++l.anomaly_packets;
+    }
+    record_anomaly(q, detected, finding);
 }
 
 uint64_t SessionState::packets_of_type(uint8_t type) const noexcept {
@@ -208,30 +220,26 @@ int32_t SessionState::layer_for(const PacketPayload& p) {
     return idx;
 }
 
-void SessionState::ingest_layer(const PacketPayload& p) {
+int32_t SessionState::ingest_layer(const PacketPayload& p) {
     const int32_t li = layer_for(p);
     if (p.layer_index >= 0) last_layer_index_ = p.layer_index;
-    if (li < 0) return;
+    if (li < 0) return -1;
     LayerSummary& l = layers_[size_t(li)];
     if (l.first_packet_id == 0) l.first_packet_id = p.packet_id;
     l.last_packet_id = p.packet_id;
     if (p.layer_index >= 0) l.layer_index = p.layer_index;
-    if ((p.anomaly_mask & TTRC_ANOM_ALL_MASK) != 0) {
-        l.anomaly_mask_any |= p.anomaly_mask & TTRC_ANOM_ALL_MASK;
-        ++l.anomaly_packets;
-    }
     if (!has_layer_token_ || p.token_index > max_token_) max_token_ = p.token_index;
     has_layer_token_ = true;
 
     if (p.packet_type == TTRC_PKT_ACTIVATION_SKETCH) {
         ++l.sketch_packets;
-        return;
+        return li;
     }
     if (p.packet_type == TTRC_PKT_ATTN_HEAD) {
         ++l.attn_packets;
         l.attn_heads = std::max(l.attn_heads, p.attn_total_heads);
         ingest_attention(p, li);
-        return;
+        return li;
     }
 
     // LayerStats.
@@ -303,6 +311,10 @@ void SessionState::ingest_layer(const PacketPayload& p) {
         s.inf_count += p.inf_count;
         ++s.stat_calls;
     }
+    if ((p.stats_valid & TTRC_STATS_EXTRAS) != 0) {
+        s.kurtosis = running_avg(s.kurtosis, s.kurt_calls, p.kurtosis);
+        ++s.kurt_calls;
+    }
     if (attn_metrics) {
         const uint32_t n = s.attn_calls;
         s.attn_entropy = running_avg(s.attn_entropy, n, p.attn_entropy);
@@ -330,6 +342,7 @@ void SessionState::ingest_layer(const PacketPayload& p) {
     }
 
     if (has_tile(p)) ingest_attention(p, li);
+    return li;
 }
 
 const LayerSummary* SessionState::find_layer(std::string_view name) const noexcept {
@@ -674,8 +687,13 @@ std::vector<std::string> SessionState::attention_layers() const {
     return names;
 }
 
-void SessionState::record_anomaly(const PacketPayload& p) {
+void SessionState::record_anomaly(const PacketPayload& p, uint32_t detected, const AnomalyFinding& f) {
     AnomalyEvent e;
+    e.detected = detected & TTRC_ANOM_ALL_MASK;
+    e.finding = f.bit;
+    e.value = f.value;
+    e.expected = f.expected;
+    e.score = f.score;
     e.packet_id = p.packet_id;
     e.token_index = p.token_index;
     e.t_mono_ns = p.t_mono_ns;

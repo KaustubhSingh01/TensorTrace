@@ -5,7 +5,9 @@
 //   * topology        unlimited dotted-name tree (memory guard only), siblings ordered by
 //                     layer index, then first appearance (execution order)
 //   * layers          per-layer cumulative statistics kept apart from a rolling per-token
-//                     window, so drift compares [t-W, t] with [t-2W, t-W] (M2 foundation)
+//                     window, so drift compares [t-W, t] with [t-2W, t-W] (M2)
+//   * anomalies       the producer's bits plus the adaptive detector's verdict (anomaly.hpp:
+//                     per-(layer, phase) robust baselines and rolling-window drift, H4 / M4)
 //   * flame           exclusive time only: nested frames are never counted twice (M3)
 //   * attention       multi-head tile cache keyed by (layer, token, head)
 //   * tokens          TokenBoundary history with wall-clock (display) and monotonic (deltas)
@@ -15,6 +17,7 @@
 // Not thread-safe: the owner serializes ingest() and the readers (the TUI holds one mutex).
 #pragma once
 
+#include "tensortrace/anomaly.hpp"
 #include "tensortrace/exporters.hpp"
 #include "tensortrace/protocol.hpp"
 
@@ -42,21 +45,7 @@ struct SessionLimits {
     // attention_tiles / 2), so a prompt heatmap survives long decodes; 0 = strict arrival order.
     size_t prefill_keep_tiles = 0;
     size_t topology_nodes = 1u << 18; // memory guard against hostile producers, not a model limit
-};
-
-// Welford mean / variance over finite values; non-finite values are only counted.
-struct RunningStats {
-    uint64_t n = 0;
-    uint64_t nonfinite = 0;
-    double mean = 0.0;
-    double m2 = 0.0;
-    double min = std::numeric_limits<double>::infinity();
-    double max = -std::numeric_limits<double>::infinity();
-
-    void add(double x) noexcept;
-    double variance() const noexcept { return n > 1 ? m2 / double(n - 1) : 0.0; }
-    double stddev() const noexcept;
-    bool empty() const noexcept { return n == 0; }
+    AnomalyConfig anomaly;            // adaptive detector; window_tokens is its drift window W
 };
 
 // One layer's metrics for one token. A module called several times in one token (shared or
@@ -71,11 +60,13 @@ struct MetricSample {
     float mean = 0, stddev = 0, rms = 0, sparsity = 0;
     float abs_max = 0, max_val = 0, min_val = 0;
     float attn_entropy = 0, attn_max = 0, attn_sink_mass = 0;
+    float kurtosis = 0; // excess kurtosis, mean over the calls that carried TTRC_STATS_EXTRAS
     uint32_t nan_count = 0, inf_count = 0;
     uint32_t anomaly_mask = 0;
     uint64_t last_packet_id = 0;
     uint32_t stat_calls = 0; // calls that carried TTRC_STATS_BASIC
     uint32_t attn_calls = 0; // calls that carried TTRC_STATS_ATTN_METRICS
+    uint32_t kurt_calls = 0; // calls that carried TTRC_STATS_EXTRAS
 };
 
 struct LayerSummary {
@@ -103,24 +94,6 @@ struct LayerSummary {
 
     // Rolling per-token samples, oldest first (at most 2 * window_tokens + 1).
     std::deque<MetricSample> recent;
-};
-
-// Aggregate of one window of per-token samples (one phase only).
-struct WindowSummary {
-    size_t tokens = 0;
-    uint64_t first_token = 0, last_token = 0;
-    RunningStats inclusive_ns, flame_ns, mean, rms, abs_max, sparsity, attn_entropy;
-    float max_abs_max = 0; // the window's largest activation
-};
-
-// Current window [t-W+1, t] versus the previous one [t-2W+1, t-W] of the newest phase.
-struct LayerDrift {
-    bool valid = false; // both windows hold at least 2 tokens
-    WindowSummary current, previous;
-    double rms_delta = 0;       // mean rms: current - previous
-    double abs_max_delta = 0;   // real MaxAct delta: max |x| current - max |x| previous
-    double sparsity_delta = 0;  // mean sparsity: current - previous
-    double latency_ratio = 0;   // mean inclusive time: current / previous (0 if unknown)
 };
 
 struct TopologyNode {
@@ -191,6 +164,9 @@ struct AnomalyEvent {
     float abs_max = 0, max_val = 0, min_val = 0, attn_entropy = 0;
     uint32_t nan_count = 0, inf_count = 0;
     uint64_t inclusive_ns = 0;
+    uint32_t detected = 0; // bits the consumer derived (adaptive checks, NaN / Inf counts)
+    uint32_t finding = 0;  // the adaptive check that value / expected / score describe (0 = none)
+    double value = 0, expected = 0, score = 0; // see AnomalyFinding
 };
 
 enum class FlameScope : uint8_t {
@@ -294,16 +270,17 @@ public:
     // Anomalies.
     const std::deque<AnomalyEvent>& anomalies() const noexcept { return anomalies_; }
     uint64_t anomaly_total() const noexcept { return anomaly_total_; }
+    const AnomalyDetector& detector() const noexcept { return detector_; }
 
     CompareState& compare() noexcept { return compare_; }
     const CompareState& compare() const noexcept { return compare_; }
 
 private:
     void start_session(uint64_t epoch);
-    void ingest_layer(const PacketPayload& p);
+    int32_t ingest_layer(const PacketPayload& p); // index into layers_ or -1
     void ingest_attention(const PacketPayload& p, int32_t layer);
     void ingest_token(const PacketPayload& p);
-    void record_anomaly(const PacketPayload& p);
+    void record_anomaly(const PacketPayload& p, uint32_t detected, const AnomalyFinding& f);
     int32_t layer_for(const PacketPayload& p); // creates the summary + topology path
     int32_t insert_topology(std::string_view name, int32_t order_index);
     void insert_child(std::vector<int32_t>& list, int32_t node);
@@ -313,6 +290,7 @@ private:
     bool keep_prefill_tile(const AttnKey& key, uint64_t packet_id);
 
     SessionLimits limits_;
+    AnomalyDetector detector_; // built from limits_.anomaly (declared after limits_)
     bool has_epoch_ = false;
     uint64_t epoch_ = 0;
     uint64_t sessions_seen_ = 0;

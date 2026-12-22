@@ -1,6 +1,6 @@
 // tensortrace: attach the live TUI to a traced session.
 //
-//   tensortrace [--session NAME] [--from-tail] [--hz N] [--export-dir DIR]
+//   tensortrace [--session NAME] [--from-tail] [--hz N] [--export-dir DIR] [anomaly options]
 //
 // Exit codes: 0 after q, 128 + signal after SIGINT / SIGTERM / SIGHUP, 1 when the terminal
 // cannot be used, 2 for invalid arguments.
@@ -34,8 +34,11 @@ void usage(std::FILE* f) {
                  "  -h, --help        show this help\n"
                  "  --version         print the version\n"
                  "\n"
+                 "%.*s"
+                 "\n"
                  "In the TUI press ? for every key. q quits; Ctrl+C, SIGTERM and SIGHUP also\n"
-                 "restore the terminal and exit.\n");
+                 "restore the terminal and exit.\n",
+                 int(tt::anomaly_options_help().size()), tt::anomaly_options_help().data());
 }
 
 bool parse_hz(const char* s, double* out) {
@@ -106,8 +109,23 @@ int main(int argc, char** argv) {
             }
             o.export_dir = v;
         } else {
-            std::fprintf(stderr, "tensortrace: unknown argument '%s' (see --help)\n", argv[i]);
-            return 2;
+            // The detector's options (all of them take a value).
+            std::string err;
+            const char* v = i + 1 < argc ? argv[i + 1] : "";
+            const int rc = tt::parse_anomaly_option(a, v, o.anomaly, o.drift_window, &err);
+            if (rc == 0) {
+                std::fprintf(stderr, "tensortrace: unknown argument '%s' (see --help)\n", argv[i]);
+                return 2;
+            }
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "tensortrace: %s needs a value\n", argv[i]);
+                return 2;
+            }
+            if (rc < 0) {
+                std::fprintf(stderr, "tensortrace: %s\n", err.c_str());
+                return 2;
+            }
+            ++i;
         }
     }
     return tt::tui::run_live(o);

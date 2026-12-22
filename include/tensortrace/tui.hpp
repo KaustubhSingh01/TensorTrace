@@ -135,7 +135,11 @@ struct TuiOptions {
     bool from_tail = false;  // start at the write head instead of the oldest packet
     double refresh_hz = 25.0; // redraw rate while packets arrive, 1..60
     std::string export_dir;  // "" = private_export_dir()
+    AnomalyConfig anomaly;   // adaptive detector thresholds (--anomaly-* flags)
+    size_t drift_window = SessionLimits{}.window_tokens; // tokens per drift window (--drift-window)
 };
+// view_limits() with the options' detector thresholds and drift window.
+SessionLimits live_limits(const TuiOptions& o) noexcept;
 // Runs the interactive TUI until q, SIGINT, SIGTERM or SIGHUP. Returns the process exit code:
 // 0 after q, 128 + signal number after a signal, 1 when the terminal could not be used.
 int run_live(const TuiOptions& o);

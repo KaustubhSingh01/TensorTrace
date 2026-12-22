@@ -876,11 +876,8 @@ int ttrc_layer_end(const char* name, const ttrc_layer_stats* stats) {
     PacketPayload p{};
     const int rc = fill_layer_stats(p, local);
     if (rc != TTRC_OK) return rc;
-    // Interim static guard carried over from v1 (fixed |x| > 6.0 outlier rule, audit M4).
-    // It is replaced by the adaptive per-(layer, phase) robust z-score detector in P3.1.
-    if ((p.stats_valid & TTRC_STATS_BASIC) != 0 && p.abs_max > 6.0f) {
-        p.anomaly_mask |= TTRC_ANOM_ABSMAX_Z;
-    }
+    // No fixed outlier threshold here (audit M4): the producer reports what it measured and
+    // the consumer judges it against the layer's own baseline (tt::AnomalyDetector).
     return publish(p);
 }
 
