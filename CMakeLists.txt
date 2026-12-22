@@ -118,7 +118,8 @@ add_library(tensortrace_core STATIC
   src/core/exporters.cpp
   src/core/anomaly.cpp
   src/core/session_state.cpp
-  src/core/ttrc.cpp)
+  src/core/ttrc.cpp
+  src/core/diff.cpp)
 target_include_directories(tensortrace_core PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -133,7 +134,7 @@ add_library(tensortrace_tui STATIC
 target_link_libraries(tensortrace_tui PUBLIC tensortrace_core ftxui::screen ftxui::dom ftxui::component)
 tensortrace_set_warnings(tensortrace_tui)
 
-add_executable(tensortrace src/cli/main.cpp src/cli/record.cpp)
+add_executable(tensortrace src/cli/main.cpp src/cli/record.cpp src/cli/diff.cpp)
 target_link_libraries(tensortrace PRIVATE tensortrace_tui)
 set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace)
@@ -260,6 +261,13 @@ target_link_libraries(test_ttrc PRIVATE tensortrace_core)
 set_target_properties(test_ttrc PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_ttrc)
 tensortrace_add_test(test_ttrc test_ttrc)
+
+# Cross-run diff: exact SNR / cosine / L2 math, alignment, gates and both report formats.
+add_executable(test_diff tests/test_diff.cpp)
+target_link_libraries(test_diff PRIVATE tensortrace_core)
+set_target_properties(test_diff PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_diff)
+tensortrace_add_test(test_diff test_diff)
 
 # Offscreen rendering of all six panels + key handling + the live binary in a pseudo-terminal.
 add_executable(test_tui_headless tests/test_tui_headless.cpp)

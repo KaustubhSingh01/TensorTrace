@@ -54,5 +54,6 @@ inline bool parse_count(const char* s, uint64_t lo, uint64_t hi, uint64_t* out) 
 // Subcommands; argv[0] is the subcommand's name. Return the process exit code.
 int record_main(int argc, char** argv);
 int replay_main(int argc, char** argv);
+int diff_main(int argc, char** argv);
 
 } // namespace tt::cli

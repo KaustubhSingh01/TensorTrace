@@ -153,6 +153,42 @@ the recording is written (also after Ctrl+C), 1 when the file cannot be written,
 arguments. `replay` exits like the live TUI (0 after `q`, 128 + the signal number), 1 when the
 file cannot be read or there is no terminal, 2 for bad arguments.
 
+### Comparing two runs
+
+`tensortrace diff` compares two recordings of the same prompt and seed, typically a reference
+(A) and a quantized or lower-precision candidate (B):
+
+```bash
+# a per-layer report
+./build/release/bin/tensortrace diff bf16.ttrc q4.ttrc
+
+# a regression gate for CI: exit 1 when a layer drifts too far or B has a NaN / Inf
+./build/release/bin/tensortrace diff bf16.ttrc q4.ttrc --format json \
+    --fail-on-nan --max-l2 0.05 --min-cosine 0.999
+```
+
+Packets are aligned by phase, token index and layer name (in order when a layer runs twice in
+one step). Per layer the report gives B − A for the inclusive time, mean, rms, \|x\| max,
+sparsity and attention entropy. Over the activation sketches, fixed-stride samples of the same
+tensor (PyTorch deep mode, the ggml bridge's `sketch_values`, the demo), it computes these
+metrics exactly, summed in double precision with e = b − a:
+
+| Metric | Definition |
+|--------|------------|
+| SNR (dB) | 10 · log10(Σa² / Σe²); +inf when the values are identical |
+| cosine | Σab / √(Σa² · Σb²) |
+| relative L2 | √(Σe² / Σa²) |
+| max abs diff | max \|e\| |
+| outlier amplification | max \|b\| / max \|a\| |
+
+A value that is finite in one run only counts as an unbounded error (relative L2 +inf, cosine
+undefined). `--max-l2` and `--min-cosine` judge each layer's pooled value and also fail when no
+sketch was compared, so a run recorded without sketches cannot pass them by accident;
+`--fail-on-nan` fails when B has any NaN or Inf value. Exit codes: 0 when every gate passes (or
+none was given), 1 when a gate fails, 2 for invalid arguments or a file that cannot be read
+completely (a damaged recording is refused, not compared in part). In the JSON report a
+non-finite number is `null`; `identical` tells +inf SNR from a missing value.
+
 ## TUI controls
 
 Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
@@ -193,11 +229,14 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
 | `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
 | `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
-| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files; `diff` of two recordings |
+| `src/core/diff.cpp` | Cross-run diff: alignment by (phase, token, layer), exact sketch metrics, regression gates, JSON and table reports |
 | `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
 | `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end |
 | `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
+| `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
+| `tests/python/test_cli_and_diff.py` | End to end: a Python producer → ring → `tensortrace record` → `tensortrace diff`, every metric against a double-precision reference, every exit code |
 | `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
