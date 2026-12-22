@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    name: C++ ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, release, asan-ubsan, tsan]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain versions
+        run: |
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+
+      # Sanitizer runtimes can abort on runners with high ASLR entropy.
+      # tsan tests also run under `setarch -R` (see CMakeLists.txt).
+      - name: Lower ASLR entropy for sanitizers
+        if: matrix.preset == 'asan-ubsan' || matrix.preset == 'tsan'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j "$(nproc)"
+
+      # Every C++ suite (ring, protocol, session / exports, anomaly, .ttrc, diff, Perfetto, the
+      # TUI and every CLI command in a pty), the demo producer, the ggml bridge stub, and
+      # install_consumer: cmake --install into the build tree and a find_package(TensorTrace)
+      # project built against it.
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+      # tensortrace demo --headless -> record -> list -> diff (self) -> export -> replay (pty)
+      - name: CLI smoke test
+        if: matrix.preset == 'release'
+        run: scripts/ci_smoke.sh build/release
+
+  llama:
+    name: C++ llama (llama.cpp v1.2.0, CPU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The pinned tag (commit checked) with the options of the development build's CMake cache:
+      # shared libraries, CPU backend only, no common library, tools, app, server, examples or
+      # tests. It lives outside the source tree, which an exported include path must not be in.
+      - name: Build llama.cpp v1.2.0
+        env:
+          LLAMA_CPP_DIR: ${{ runner.temp }}/llama.cpp
+        run: |
+          git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp "$LLAMA_CPP_DIR"
+          test "$(git -C "$LLAMA_CPP_DIR" rev-parse HEAD)" = 7b923e60af99239b876f33c192b736623ab573cf
+          cmake -S "$LLAMA_CPP_DIR" -B "$LLAMA_CPP_DIR/build" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF \
+            -DGGML_CPU_ALL_VARIANTS=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build "$LLAMA_CPP_DIR/build" -j "$(nproc)"
+
+      - name: Configure, build and test the llama preset
+        env:
+          LLAMA_CPP_DIR: ${{ runner.temp }}/llama.cpp
+        run: |
+          cmake --preset llama
+          cmake --build --preset llama -j "$(nproc)"
+          ctest --preset llama
+
+  lint:
+    name: Lint (bash -n, ruff)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: bash -n scripts/*.sh
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script"
+            echo "ok: $script"
+          done
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # ruff also formats the Python blocks of the Markdown files
+      - name: ruff
+        run: |
+          python -m pip install "ruff==0.17.8"
+          ruff check .
+          ruff format --check .
+
+  python:
+    name: pytest (CPU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # the library, the tensortrace CLI (record / diff / export tests) and tt_ring_dump
+      - name: Build the release preset
+        run: |
+          cmake --preset release
+          cmake --build --preset release -j "$(nproc)"
+
+      - name: Install the package with CPU torch and pyarrow
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[torch,parquet,dev]"
+
+      - name: pytest
+        env:
+          TENSORTRACE_PRESET: release
+          TENSORTRACE_LIB: ${{ github.workspace }}/build/release/lib/libtensortrace_hook.so
+        run: python -m pytest -q
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The build stage builds the release preset and runs ctest; the image fails on any test.
+      - name: docker build
+        run: docker build -t tensortrace:ci .
+
+      - name: Run the image's binaries
+        run: |
+          docker run --rm tensortrace:ci tensortrace --version
+          docker run --rm tensortrace:ci tensortrace demo --headless --requests 1 \
+            --decode-tokens 2 --tokens-per-s 0 --speed 0 --capacity 64

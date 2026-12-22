@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-set -e
+# Run the test suite for one CMake preset (default: release) plus shell syntax checks.
+set -euo pipefail
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD="$ROOT/build"
-rm -f /dev/shm/tensortrace
-LD_LIBRARY_PATH="$BUILD/lib" "$BUILD/bin/test_ring"
+PRESET="${1:-release}"
+
+cd "$ROOT"
+for script in scripts/*.sh; do
+    bash -n "$script"
+done
+echo "bash -n: scripts/*.sh OK"
+
+ctest --preset "$PRESET"

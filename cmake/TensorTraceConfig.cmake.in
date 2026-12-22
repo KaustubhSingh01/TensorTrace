@@ -1,0 +1,20 @@
+# TensorTrace CMake package (P4.2):
+#
+#   find_package(TensorTrace 2.0 REQUIRED)
+#   target_link_libraries(my_producer PRIVATE TensorTrace::tensortrace_hook)
+#
+# Targets:
+#   TensorTrace::tensortrace_hook  libtensortrace_hook.so: the C ABI producers publish through
+#                                  (tensortrace/c_api.h)
+#   TensorTrace::tensortrace_core  static consumer core: ShmReader, SessionState, the adaptive
+#                                  anomaly detector, .ttrc files, diff and the exporters
+#                                  (tensortrace/*.hpp, C++17)
+#   TensorTrace::tensortrace_ggml  static llama.cpp / ggml bridge (tensortrace/ggml_bridge.h);
+#                                  a stub unless TensorTrace was built with TENSORTRACE_WITH_LLAMA=ON
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/TensorTraceTargets.cmake")
+check_required_components(TensorTrace)
