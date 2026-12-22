@@ -76,7 +76,12 @@ hooked call with CUDA events, and on CPU with `perf_counter_ns`. Each output is 
 a deterministic stride (at most 65,536 values, no RNG, never a full-size copy). All statistics
 for a step are computed together on the device, with one device-to-host copy and one stream
 sync per step. Deep mode also hooks the attention and MLP modules and publishes activation
-sketches. Every hook is removed when the `with` block exits, even if the block or the model
+sketches. For a model loaded with `attn_implementation="eager"` it captures the real
+`[batch, heads, queries, keys]` attention of prefill and decode steps. Per head, the entropy, the
+largest weight and the sink mass are computed exactly on the device. The first `max_heads` heads
+(default 4) are published as 32 x 32 tiles, which the TUI's `n` / `p` keys flip through. An
+SDPA or FlashAttention model returns no weights: it gets a single warning and no attention data.
+Every hook is removed when the `with` block exits, even if the block or the model
 raises. Python publishes only through `libtensortrace_hook.so` via the verified ctypes
 binding `python/tensortrace/_ffi.py`, and has no copy of the wire format.
 

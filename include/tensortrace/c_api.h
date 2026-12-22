@@ -82,7 +82,7 @@ extern "C" {
 /* ---- Packet flags (uint8_t) ------------------------------------------------------------ */
 #define TTRC_FLAG_NAME_TRUNCATED (1u << 0)   /* layer_name was cut on a UTF-8 boundary */
 #define TTRC_FLAG_SHAPE_TRUNCATED (1u << 1)  /* more than 8 dims; first 8 kept */
-#define TTRC_FLAG_ATTN_DOWNSAMPLED (1u << 2) /* source tile > 32x32 was downsampled */
+#define TTRC_FLAG_ATTN_DOWNSAMPLED (1u << 2) /* tile shows fewer rows/cols than its source */
 #define TTRC_FLAG_TAG_TRUNCATED (1u << 3)    /* extra_tag was cut on a UTF-8 boundary */
 
 /* ---- Layer kinds ----------------------------------------------------------------------- */
@@ -210,8 +210,9 @@ typedef struct ttrc_attn_tile {
     uint32_t rows;
     uint32_t cols;
     uint32_t row_stride;
-    uint32_t q_len; /* query length of the source attention before any downsampling */
-    uint32_t k_len; /* key length of the source attention before any downsampling */
+    uint32_t q_len; /* query length of the source attention before any downsampling (0 = rows) */
+    uint32_t k_len; /* key length of the source attention before any downsampling (0 = cols);
+                       a tile smaller than q_len x k_len is flagged TTRC_FLAG_ATTN_DOWNSAMPLED */
     float entropy;  /* exact per-head metrics computed before downsampling */
     float max_weight;
     float sink_mass;

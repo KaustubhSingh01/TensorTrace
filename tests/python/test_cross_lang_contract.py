@@ -265,7 +265,7 @@ class Recorder:
         check_data = rows <= 32 and cols <= 32
         if check_data:
             f["data_nz"] = tile_nz(arr, rows, cols, stride)
-        else:
+        if not check_data or q > rows or k > cols:  # a tile smaller than its declared source
             flags |= F.FLAG_ATTN_DOWNSAMPLED
         f["flags"] = flags
         self._publish(
@@ -778,6 +778,36 @@ def test_oversized_tiles_keep_sink_column_first_last_rows_and_source_dims(
     sink = [row[0] for row in pre]
     assert len(pre) == 32 and sink[0] == 1000.0 and sink[-1] == 1000.0 + rows - 1
     assert sink == sorted(sink) and len(set(sink)) == 32, "rows sampled evenly, first and last kept"
+
+
+def test_producer_downsampled_tiles_are_flagged_and_kept_bit_exact(
+    producer, ring_dump_exe, tmp_path
+):
+    """A producer that already downsampled a tile (torch_hook does it on the GPU, with the
+    library's rule) declares the source dims: the tile is stored as is and flagged."""
+    lib = producer
+    name = ring_name("predown")
+    lib.session_open(capacity=16, shm_name=name)
+    rec = Recorder(lib)
+    grid = [float(r * 32 + c) / 1024.0 for r in range(32) for c in range(32)]
+    row = [1.0 / 32] * 32
+    prefill = {"token_index": 0, "phase": F.PHASE_PREFILL}
+    rec.attn("model.layers.1.self_attn", grid, 32, 32, q_len=128, k_len=128, **prefill)
+    decode = {"phase": F.PHASE_DECODE}
+    rec.attn("model.layers.1.self_attn", row, 1, 32, q_len=1, k_len=77, token_index=1, **decode)
+    rec.attn("model.layers.1.self_attn", row, 1, 32, q_len=1, k_len=32, token_index=2, **decode)
+    dump = dump_ring(ring_dump_exe, name, tmp_path / "predown.jsonl")
+    assert_clean(dump, read=3)
+    epoch = lib.session_epoch()
+    for i, (got, exp) in enumerate(zip(dump.packets, rec.expected, strict=True)):
+        assert_packet(got, exp, i + 1, epoch)  # data[] bit exact: nothing was resampled
+    flags = [p["flags"] & F.FLAG_ATTN_DOWNSAMPLED for p in dump.packets]
+    assert flags == [F.FLAG_ATTN_DOWNSAMPLED, F.FLAG_ATTN_DOWNSAMPLED, 0]
+    assert [p["aux_u64"] for p in dump.packets] == [
+        (128 << 32) | 128,
+        (1 << 32) | 77,
+        (1 << 32) | 32,
+    ]
 
 
 def test_cpu_timing_stack_through_the_binding(producer, ring_dump_exe, tmp_path):

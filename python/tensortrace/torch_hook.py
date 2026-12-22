@@ -32,7 +32,19 @@ Fast mode
 Deep mode
     Fast mode plus the attention and MLP modules, and an ActivationSketch packet (up to
     ``sketch_values`` evenly spaced values of the sample) per sampled output, for run-to-run
-    diffs.
+    diffs. Attention modules that return their weights (``attn_implementation="eager"``) give
+    the real ``[batch, heads, queries, keys]`` probabilities of batch element 0: a prefill
+    step's ``Q == K`` square, a decode step's single query row. Per head, the mean row entropy
+    (nats), the largest weight and the sink mass (mean weight of key 0) are computed exactly
+    on the device from the full matrix; the self-attention LayerStats packet carries the mean
+    / max / mean of them over all heads. The first ``max_heads`` heads (default 4) are also
+    published as AttnHead tiles, downsampled on the device to at most 32 x 32 with the C
+    library's rule (evenly spaced rows; key 0 kept exactly, the other keys max-pooled in 31
+    bins), so the TUI's ``n`` / ``p`` flip between real heads. Metrics and tiles ride in the
+    step's single device-to-host copy. A model whose attention returns no weights (SDPA,
+    FlashAttention) gets one warning and no attention data, never made-up data. The attention
+    work runs in the module's exit hook, inside the enclosing block's time: deep-mode timings
+    include the tracer's own work, so use fast mode for latency.
 
 Errors inside the tracer never break the traced model: the first one disables tracing with a
 ``RuntimeWarning`` (``strict=True`` raises instead). A step whose forward raises publishes
@@ -64,6 +76,9 @@ MODES = ("fast", "deep")
 DEFAULT_CAPACITY = 4096
 DEFAULT_MAX_SAMPLES = 65536
 DEFAULT_SKETCH_VALUES = 256
+DEFAULT_MAX_HEADS = 4
+#: Attention metrics per head (:func:`attention_metrics`).
+ATTN_FIELDS = ("entropy", "max_weight", "sink_mass")
 
 #: Columns of the per-step statistics matrix (:func:`batched_stats`).
 STAT_FIELDS = (
@@ -91,6 +106,7 @@ _BLOCK_RE = re.compile(r"(?:^|\.)(?:layers|layer|h|blocks|block)\.\d+$")
 _ATTENTION_LEAVES = frozenset({"self_attn", "attn", "attention", "self_attention"})
 _MLP_LEAVES = frozenset({"mlp", "feed_forward", "ffn"})
 _COORD_CACHE = 16
+_ATTN_CHUNK = 1 << 24  # float32 elements of attention converted at a time (64 MB)
 
 _DTYPE_CODES = {
     torch.float32: F.DTYPE_F32,
@@ -253,18 +269,66 @@ def sketch_layout(count: int, values: int) -> tuple[int, int]:
 
 
 # --------------------------------------------------------------------------------------------
+# Attention (deep mode)
+# --------------------------------------------------------------------------------------------
+def attention_metrics(weights: torch.Tensor, chunk: int = _ATTN_CHUNK) -> torch.Tensor:
+    """[H, 3] float32 (columns ``ATTN_FIELDS``) of the attention probabilities ``weights``
+    [H, Q, K], computed exactly from every query row and key: the mean over query rows of the
+    row entropy ``-sum p ln p`` (nats, 0 ln 0 = 0), the largest weight, and the sink mass, the
+    mean over query rows of the weight of key 0. Sums accumulate in float64; at most ``chunk``
+    values are converted to float32 at a time. NaN weights give NaN metrics. Only device
+    kernels: no host data is copied to the device and nothing synchronises."""
+    heads, q_len, k_len = (int(d) for d in weights.shape)
+    rows = max(1, min(q_len, chunk // max(1, heads * k_len)))
+    entropy = torch.zeros(heads, dtype=torch.float64, device=weights.device)
+    for q0 in range(0, q_len, rows):
+        p = weights[:, q0 : q0 + rows].float()
+        entropy += torch.special.entr(p).sum(dim=-1, dtype=torch.float64).sum(dim=-1)
+    sink = weights[:, :, 0].sum(dim=-1, dtype=torch.float64) / q_len
+    peak = weights.amax(dim=(1, 2)).to(torch.float64)
+    return torch.stack([entropy / q_len, peak, sink], dim=1).to(torch.float32)
+
+
+def downsample_tile(tile: torch.Tensor, dim: int = F.MAX_ATTN_DIM) -> torch.Tensor:
+    """[..., Q, K] -> [..., min(Q, dim), min(K, dim)] float32 with the rule of the C library
+    (``ttrc_publish_attn_tile``): with Q > dim, row i is source row
+    ``(i (Q - 1) + (dim - 1) // 2) // (dim - 1)``; with K > dim, column 0 (the attention sink)
+    is kept exactly and column b + 1 is the maximum of source columns
+    ``[1 + b (K - 1) // (dim - 1), 1 + (b + 1) (K - 1) // (dim - 1))``, NaN propagating.
+    The indices are computed on the tile's device: nothing is copied from the host."""
+    q_len, k_len = int(tile.shape[-2]), int(tile.shape[-1])
+    device = tile.device
+    if q_len > dim:
+        i = torch.arange(dim, dtype=torch.int64, device=device)
+        tile = tile.index_select(-2, (i * (q_len - 1) + (dim - 1) // 2) // (dim - 1))
+    if k_len > dim:
+        bins = dim - 1
+        width = max((b + 1) * (k_len - 1) // bins - b * (k_len - 1) // bins for b in range(bins))
+        b = torch.arange(bins, dtype=torch.int64, device=device)
+        lo = 1 + b * (k_len - 1) // bins
+        hi = 1 + (b + 1) * (k_len - 1) // bins
+        offsets = torch.arange(width, dtype=torch.int64, device=device)
+        cols = torch.minimum(lo.unsqueeze(1) + offsets, (hi - 1).unsqueeze(1))  # repeats: same max
+        binned = tile.index_select(-1, cols.reshape(-1))
+        binned = binned.reshape(*tile.shape[:-1], bins, width).amax(dim=-1)
+        tile = torch.cat([tile[..., :1], binned], dim=-1)
+    return tile.float()
+
+
+# --------------------------------------------------------------------------------------------
 # Tracer internals
 # --------------------------------------------------------------------------------------------
 class _Slot:
     """One hooked module (or the model itself)."""
 
-    __slots__ = ("name", "name_bytes", "kind", "stats")
+    __slots__ = ("name", "name_bytes", "kind", "stats", "attention")
 
-    def __init__(self, name: str, kind: int, stats: bool) -> None:
+    def __init__(self, name: str, kind: int, stats: bool, attention: bool = False) -> None:
         self.name = name
         self.name_bytes = name.replace("\0", "?").encode("utf-8", "replace")
         self.kind = kind
         self.stats = stats
+        self.attention = attention
 
 
 class _Record:
@@ -289,6 +353,8 @@ class _Record:
         "dev_index",
         "incl",
         "child",
+        "attn",
+        "attn_base",
     )
 
     def __init__(self, slot: _Slot, depth: int, parent: _Record | None, defaults: tuple) -> None:
@@ -306,12 +372,24 @@ class _Record:
         self.dtype, self.dev_kind, self.dev_index = defaults
         self.incl = 0
         self.child = 0
+        self.attn: tuple[int, int, int, int, int, int] | None = None  # heads, q, k, shown, r, c
+        self.attn_base = 0
 
 
 class _Step:
     """One call of the traced model (prefill or one decode token)."""
 
-    __slots__ = ("phase", "n_tokens", "records", "ended", "counts", "events", "aborted", "stream")
+    __slots__ = (
+        "phase",
+        "n_tokens",
+        "records",
+        "ended",
+        "counts",
+        "events",
+        "aborted",
+        "stream",
+        "attn",
+    )
 
     def __init__(self, phase: int, n_tokens: int, stream: object | None) -> None:
         self.phase = phase
@@ -322,6 +400,7 @@ class _Step:
         self.events = 0
         self.aborted = False
         self.stream = stream
+        self.attn: list[tuple[_Record, torch.Tensor]] = []  # flat float32 parts, see _attention
 
 
 class _Lane(threading.local):
@@ -408,6 +487,7 @@ class Tracer:
         max_samples: int = DEFAULT_MAX_SAMPLES,
         sketch: bool | None = None,
         sketch_values: int = DEFAULT_SKETCH_VALUES,
+        max_heads: int = DEFAULT_MAX_HEADS,
         model_id: str | None = None,
         seed: int = 0,
         strict: bool = False,
@@ -421,6 +501,8 @@ class Tracer:
         sketch = (mode == "deep") if sketch is None else bool(sketch)
         if sketch and not 1 <= sketch_values <= F.DATA_ELEMS:
             raise ValueError(f"sketch_values must be in [1, {F.DATA_ELEMS}]")
+        if not 0 <= max_heads <= 0xFFFF:
+            raise ValueError("max_heads must be in [0, 65535]")
         self.model = model
         self.mode = mode
         self.strict = strict
@@ -431,6 +513,7 @@ class Tracer:
         self._exclude = _compile_filter(exclude, "exclude")
         self._max_samples = int(max_samples)
         self._sketch_values = int(sketch_values) if sketch else 0
+        self._max_heads = int(max_heads)
         self._model_id = model_id
         self._seed = int(seed)
 
@@ -562,7 +645,8 @@ class Tracer:
         for name, module in self.model.named_modules():
             if not name or module is self.model or not self._selected(name, module):
                 continue
-            slot = _Slot(name, F.KIND_AUTO, stats=True)
+            attention = self.mode == "deep" and name.rsplit(".", 1)[-1] in _ATTENTION_LEAVES
+            slot = _Slot(name, F.KIND_AUTO, stats=True, attention=attention)
             self._handles.append(
                 module.register_forward_pre_hook(functools.partial(self._enter, slot))
             )
@@ -591,6 +675,9 @@ class Tracer:
             "torch": torch.__version__,
             "transformers": _transformers_version(),
         }
+        if self.mode == "deep":
+            manifest["max_heads"] = self._max_heads
+            manifest["attn_implementation"] = getattr(config, "_attn_implementation", None)
         if self._device.type == "cuda":
             manifest["device_name"] = torch.cuda.get_device_name(self._device)
         dev_kind, _ = _device_code(self._device)
@@ -670,6 +757,8 @@ class Tracer:
                     self._describe(rec, tensor)
                     if slot.stats:
                         self._sample(lane, step, rec, tensor)
+                if slot.attention:
+                    self._attention(step, rec, output)
             if not stack:
                 lane.step = None
                 self._end_step(lane, step)
@@ -733,6 +822,44 @@ class Tracer:
         step.counts.append(count)
         rec.row, rec.count, rec.stride = row, count, stride
 
+    def _attention(self, step: _Step, rec: _Record, output: object) -> None:
+        """Deep mode: metrics and tiles of the attention probabilities ``output[1]``."""
+        weights = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else None
+        if weights is None:
+            impl = getattr(getattr(self.model, "config", None), "_attn_implementation", None)
+            self._warn_once(
+                "attn-none",
+                f"tensortrace: {rec.slot.name} returned no attention weights "
+                f"(attn_implementation={impl!r}); deep mode publishes attention only for models "
+                "loaded with attn_implementation='eager'",
+            )
+            return
+        if (
+            not isinstance(weights, torch.Tensor)
+            or weights.dim() != 4
+            or not weights.is_floating_point()
+        ):
+            shape = tuple(weights.shape) if isinstance(weights, torch.Tensor) else type(weights)
+            self._warn_once(
+                "attn-shape",
+                f"tensortrace: {rec.slot.name} returned {shape} as attention weights; expected "
+                "[batch, heads, queries, keys]: no attention data is published for it",
+            )
+            return
+        w = weights.detach()[0]  # [H, Q, K] of batch element 0
+        heads, q_len, k_len = (int(d) for d in w.shape)
+        if heads == 0 or q_len == 0 or k_len == 0:
+            return
+        shown = min(self._max_heads, heads)
+        metrics = attention_metrics(w)  # [H, 3], exact, before any downsampling
+        parts = [metrics.reshape(-1), metrics[:, 0].mean().reshape(1)]
+        parts += [metrics[:, 1].amax().reshape(1), metrics[:, 2].mean().reshape(1)]
+        rows, cols = min(q_len, F.MAX_ATTN_DIM), min(k_len, F.MAX_ATTN_DIM)
+        if shown:
+            parts.append(downsample_tile(w[:shown]).reshape(-1))
+        step.attn.append((rec, torch.cat(parts)))
+        rec.attn = (heads, q_len, k_len, shown, rows, cols)
+
     def _coords(
         self, lane: _Lane, shape: tuple[int, ...], stride: int, device: torch.device
     ) -> tuple[torch.Tensor, ...]:
@@ -786,6 +913,8 @@ class Tracer:
                 step.records[0].ev1.synchronize()  # type: ignore[union-attr]
                 self.syncs += 1
             return []
+        device = parts[0].device
+        parts = [p if p.device == device else p.to(device) for p in parts]
         flat = parts[0] if len(parts) == 1 else torch.cat(parts)
         if flat.device.type != "cuda":
             return flat.tolist()
@@ -820,6 +949,11 @@ class Tracer:
             sketch_base = rows * N_STATS
             if self._sketch_values:
                 parts.append(sketch_gather(samples, counts, self._sketch_values).reshape(-1))
+        offset = sum(p.numel() for p in parts)
+        for rec, part in step.attn:
+            rec.attn_base = offset
+            offset += part.numel()
+            parts.append(part)
         host = self._fetch(lane, step, parts)
 
         if step.stream is not None:
@@ -878,6 +1012,8 @@ class Tracer:
                     if v[12] > 0:
                         s.kurtosis = v[11]
                         valid |= F.STATS_EXTRAS
+                if rec.attn is not None:
+                    valid |= self._publish_attention(lib, step, rec, token, host, s)
                 s.stats_valid = valid
                 self._call(True, lib.publish_layer_stats, s)
                 if k and rec.row >= 0:
@@ -896,6 +1032,45 @@ class Tracer:
                     )
             n_tokens = step.n_tokens if step.n_tokens > 0 else 1
             self._call(True, lib.end_token, token, step.phase, n_tokens, max(1, root.incl))
+
+    def _publish_attention(
+        self,
+        lib: F.Library,
+        step: _Step,
+        rec: _Record,
+        token: int,
+        host: list[float],
+        s: F.LayerStats,
+    ) -> int:
+        """Publishes the AttnHead tiles of ``rec`` and puts the layer metrics (mean entropy, max
+        weight, mean sink mass over all heads) on its LayerStats ``s``; returns the flag."""
+        heads, q_len, k_len, shown, rows, cols = rec.attn  # type: ignore[misc]
+        base = rec.attn_base
+        layer = base + 3 * heads
+        tiles = layer + 3
+        size = rows * cols
+        for h in range(shown):
+            entropy, peak, sink = host[base + 3 * h : base + 3 * h + 3]
+            self._call(
+                True,
+                lib.publish_attn_tile,
+                rec.slot.name_bytes,
+                array.array("f", host[tiles + h * size : tiles + (h + 1) * size]),
+                rows,
+                cols,
+                phase=step.phase,
+                token_index=token,
+                head_idx=h,
+                total_heads=heads,
+                q_len=q_len,
+                k_len=k_len,
+                entropy=entropy,
+                max_weight=peak,
+                sink_mass=sink,
+            )
+        s.attn_total_heads = heads
+        s.attn_entropy, s.attn_max, s.attn_sink_mass = host[layer : layer + 3]
+        return F.STATS_ATTN_METRICS
 
     def _call(
         self, packet: bool, fn: Callable[..., object], *args: object, **kwargs: object

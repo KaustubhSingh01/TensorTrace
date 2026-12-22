@@ -508,6 +508,16 @@ void test_session_and_publish() {
               p.layer_index == 2,
           "head index / total / layer index");
     CHECK(p.aux_u64 == ((1ull << 32) | 300u) && p.attn_rows == 1 && p.attn_cols == 3, "q_len/k_len kept");
+    CHECK((p.flags & TTRC_FLAG_ATTN_DOWNSAMPLED) != 0,
+          "a 1x3 tile of a 1x300 source is flagged downsampled (producer-side downsampling)");
+    {
+        auto whole = at;
+        whole.k_len = 3; // the tile is the whole source
+        CHECK(ttrc_publish_attn_tile(&whole) == TTRC_OK, "publish a complete 1x3 tile");
+        ring.last(p);
+        CHECK((p.flags & TTRC_FLAG_ATTN_DOWNSAMPLED) == 0 && p.aux_u64 == ((1ull << 32) | 3u),
+              "a tile equal to its source is not flagged");
+    }
     {
         const uint64_t before = p.packet_id;
         auto bad = at;

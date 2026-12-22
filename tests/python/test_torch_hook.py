@@ -11,10 +11,11 @@ import array
 import json
 import math
 import sys
+import warnings
 
 import pytest
 from conftest import ring_name
-from ringdump import decoded, dump_ring, shm_path
+from ringdump import decoded, dump_ring, from_bits, shm_path
 from tensortrace import _ffi as F
 
 torch = pytest.importorskip("torch")
@@ -27,7 +28,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 LAYERS = 2
+HEADS = 4
 PROMPT = [[1, 5, 9, 14, 3, 7, 22]]
+LONG_PROMPT = [[(7 * i + 3) % 250 + 2 for i in range(40)]]  # > 32 keys: tiles are downsampled
 STAT_NAMES = ("mean", "stddev", "rms", "sparsity", "kurtosis")
 EXACT_NAMES = ("min_val", "max_val", "abs_max")
 
@@ -50,10 +53,10 @@ def prompt(device: str = "cpu"):
     return ids, torch.ones_like(ids)
 
 
-def generate(model, tokens: int, *, device: str = "cpu", **kw):
-    ids, mask = prompt(device)
+def generate(model, tokens: int, *, device: str = "cpu", ids=None, **kw):
+    ids = torch.tensor(PROMPT if ids is None else ids, device=device)
     kw.setdefault("do_sample", False)
-    return model.generate(ids, attention_mask=mask, max_new_tokens=tokens, **kw)
+    return model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=tokens, **kw)
 
 
 def hook_count(model) -> int:
@@ -114,6 +117,120 @@ def assert_stats_like_c(got: dict, want, what: str) -> None:
     )
 
 
+def tile_of(p: dict) -> list[list[float]]:
+    """The attention tile of a decoded packet (row r, column c at data[r * 32 + c])."""
+    words = {i: bits for i, bits in p["data_nz"]}
+    dim = F.MAX_ATTN_DIM
+    return [
+        [from_bits(words.get(r * dim + c, 0)) for c in range(p["attn_cols"])]
+        for r in range(p["attn_rows"])
+    ]
+
+
+def capture_attention(model):
+    """Records the full attention probabilities [B, H, Q, K] of every self_attn call."""
+    captured: dict[str, list] = {}
+
+    def keep(name):
+        def hook(module, args, output):
+            captured.setdefault(name, []).append(output[1].detach().clone())
+
+        return hook
+
+    handles = [
+        m.register_forward_hook(keep(n))
+        for n, m in model.named_modules()
+        if n.endswith(".self_attn")
+    ]
+    return captured, handles
+
+
+def reference_metrics(w) -> list[tuple[float, float, float]]:
+    """(entropy, max weight, sink mass) per head of w [H, Q, K], in float64 on the CPU."""
+    p = w.detach().cpu().double()
+    entropy = torch.special.entr(p).sum(dim=-1).mean(dim=-1)
+    peak = p.amax(dim=(1, 2))
+    sink = p[:, :, 0].mean(dim=-1)
+    return list(zip(entropy.tolist(), peak.tolist(), sink.tolist(), strict=True))
+
+
+def close(a: float, b: float) -> bool:
+    return math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-7)
+
+
+def c_library_tiles(ffi, exe, tmp_path, items) -> list[dict]:
+    """Publishes full [Q, K] matrices through ``ttrc_publish_attn_tile``, which downsamples
+    them itself, and returns the packets read back by the C++ reader."""
+    name = ring_name("cref")
+    ffi.session_open(4096, name)
+    for layer, token, phase, head, heads, full in items:
+        q, k = full.shape
+        data = array.array("f", full.float().reshape(-1).tolist())
+        ffi.publish_attn_tile(
+            layer, data, q, k, token_index=token, phase=phase, head_idx=head, total_heads=heads
+        )
+    dump = dump_ring(exe, name, tmp_path / "cref.jsonl")
+    assert dump.returncode == 0 and dump.summary["read"] == len(items), dump.events
+    assert ffi.session_close()
+    return [decoded(p) for p in dump.packets]
+
+
+def check_attention(ffi, exe, tmp_path, packets, captured, shown, shapes) -> None:
+    """AttnHead tiles and metrics against the captured weights: metrics against a float64
+    reference, tiles bit for bit against the C library's own downsampling."""
+    tbs = by_type(packets, F.PKT_TOKEN_BOUNDARY)
+    heads = by_type(packets, F.PKT_ATTN_HEAD)
+    assert len(tbs) == len(shapes) and len(heads) == len(shapes) * LAYERS * shown
+    layer_stats = {
+        (p["name"], p["token_index"]): p
+        for p in by_type(packets, F.PKT_LAYER_STATS)
+        if p["name"].endswith(".self_attn")
+    }
+    items, it = [], iter(heads)
+    for step, (tb, (q_len, k_len)) in enumerate(zip(tbs, shapes, strict=True)):
+        token, phase = tb["token_index"], tb["phase"]
+        assert phase == (F.PHASE_PREFILL if q_len > 1 else F.PHASE_DECODE)
+        for layer in range(LAYERS):
+            name = f"model.layers.{layer}.self_attn"
+            full = captured[name][step][0]  # batch element 0: [H, Q, K]
+            assert tuple(full.shape) == (HEADS, q_len, k_len)
+            ref = reference_metrics(full)
+            for h in range(shown):
+                p = next(it)
+                assert (p["name"], p["token_index"], p["phase"]) == (name, token, phase)
+                assert (p["attn_head_idx"], p["attn_total_heads"]) == (h, HEADS)
+                assert p["aux_u64"] == (q_len << 32) | k_len
+                assert (p["attn_rows"], p["attn_cols"]) == (min(q_len, 32), min(k_len, 32))
+                down = bool(p["flags"] & F.FLAG_ATTN_DOWNSAMPLED)
+                assert down == (q_len > 32 or k_len > 32)
+                assert (
+                    p["stats_valid"] & F.STATS_ATTN_TILE and p["stats_valid"] & F.STATS_ATTN_METRICS
+                )
+                got = (p["attn_entropy"], p["attn_max"], p["attn_sink_mass"])
+                assert all(close(g, w) for g, w in zip(got, ref[h], strict=True)), (got, ref[h])
+                if not down:
+                    assert tile_of(p) == full[h].float().tolist(), "a small tile is copied as is"
+                items.append((name, token, phase, h, HEADS, full[h]))
+            ls = layer_stats[(name, token)]
+            assert ls["stats_valid"] & F.STATS_ATTN_METRICS and ls["attn_total_heads"] == HEADS
+            layer_ref = (
+                math.fsum(m[0] for m in ref) / HEADS,
+                max(m[1] for m in ref),
+                math.fsum(m[2] for m in ref) / HEADS,
+            )
+            got = (ls["attn_entropy"], ls["attn_max"], ls["attn_sink_mass"])
+            assert all(close(g, w) for g, w in zip(got, layer_ref, strict=True)), (got, layer_ref)
+    reference = c_library_tiles(ffi, exe, tmp_path, items)
+    for p, r in zip(heads, reference, strict=True):
+        assert (p["attn_rows"], p["attn_cols"], p["aux_u64"]) == (
+            r["attn_rows"],
+            r["attn_cols"],
+            r["aux_u64"],
+        )
+        assert p["flags"] & F.FLAG_ATTN_DOWNSAMPLED == r["flags"] & F.FLAG_ATTN_DOWNSAMPLED
+        assert p["data_nz"] == r["data_nz"], f"tile differs from the C downsampling: {p['name']}"
+
+
 def expected_frames() -> list[tuple[str, int, int]]:
     """(name, depth, kind) of one fast-mode step of the tiny model, in end (publication) order."""
     out: list[tuple[str, int, int]] = []
@@ -163,7 +280,8 @@ def test_include_exclude_and_double_install(tiny, producer):
             tracer.install()
     assert not producer.session_is_open(), "the tracer closes the session it opened"
     assert hook_count(tiny) == before
-    for bad in ({"mode": "turbo"}, {"max_samples": 0}, {"sketch": True, "sketch_values": 0}):
+    bad_options = ({"mode": "turbo"}, {"max_samples": 0}, {"sketch": True, "sketch_values": 0})
+    for bad in (*bad_options, {"max_heads": -1}, {"max_heads": 1 << 16}):
         with pytest.raises(ValueError):
             TH.Tracer(tiny, **bad)
     with pytest.raises(TypeError):
@@ -446,6 +564,94 @@ def test_deep_mode_publishes_attention_and_mlp_stats_and_sketches(
             assert sk["data"] == flat[:: sk["aux_u64"]][:256].tolist()
 
 
+def test_attention_downsampling_matches_the_c_rule():
+    gen = torch.Generator().manual_seed(11)
+    for q_len, k_len in ((1, 33), (1, 100), (40, 40), (33, 77), (64, 32), (5, 7)):
+        full = torch.rand(3, q_len, k_len, generator=gen)
+        full[0, :, 1::5] = math.nan  # NaN wins its bin
+        tile = TH.downsample_tile(full)
+        rows, cols = min(q_len, 32), min(k_len, 32)
+        assert tuple(tile.shape) == (3, rows, cols) and tile.dtype == torch.float32
+        for h in range(3):
+            for i in range(rows):
+                src = i if q_len <= 32 else (i * (q_len - 1) + 15) // 31
+                row = full[h, src].tolist()
+                if k_len <= 32:
+                    want = row
+                else:  # column 0 kept, then 31 max-pooled bins (NaN propagating)
+                    want = [row[0]]
+                    for b in range(31):
+                        lo, hi = 1 + b * (k_len - 1) // 31, 1 + (b + 1) * (k_len - 1) // 31
+                        part = row[lo:hi]
+                        want.append(math.nan if any(map(math.isnan, part)) else max(part))
+                got = tile[h, i].tolist()
+                assert all(same_float(g, w, 0.0) for g, w in zip(got, want, strict=True))
+
+
+def test_attention_metrics_are_exact_per_head():
+    gen = torch.Generator().manual_seed(5)
+    w = torch.softmax(torch.randn(4, 9, 13, generator=gen) * 3, dim=-1)
+    w[2] = 0.0
+    w[2, :, 0] = 1.0  # a pure sink head: entropy 0, sink mass 1
+    w[3, 4, 6] = math.nan
+    got = TH.attention_metrics(w, chunk=13 * 4 * 2).tolist()  # 2 query rows per chunk
+    ref = reference_metrics(w)
+    for h in range(3):
+        assert all(close(g, r) for g, r in zip(got[h], ref[h], strict=True)), (h, got[h], ref[h])
+    assert got[2] == [0.0, 1.0, 1.0]
+    assert math.isnan(got[3][0]) and math.isnan(got[3][1]), "NaN weights give NaN metrics"
+
+
+def test_deep_mode_attention_prefill_and_decode_match_the_c_library(
+    tiny, ffi, ring_dump_exe, tmp_path
+):
+    """Prefill (Q == K) and decode (Q == 1) attention of the eager tiny model: 7 and 8 keys
+    (tiles kept whole) and 40 and 41 keys (downsampled to 32 rows and columns, sink kept)."""
+
+    def run():
+        return generate(tiny, 2), generate(tiny, 2, ids=LONG_PROMPT)
+
+    plain = run()
+    captured, handles = capture_attention(tiny)
+    try:
+        tracer, traced, packets = traced_packets(
+            ffi, ring_dump_exe, tmp_path, tiny, run, mode="deep", max_heads=3
+        )
+    finally:
+        for h in handles:
+            h.remove()
+    assert all(torch.equal(a, b) for a, b in zip(plain, traced, strict=True))
+    assert tracer.errors == [] and tracer.steps == 4
+    manifest = manifest_of(packets[0])
+    assert (manifest["max_heads"], manifest["attn_implementation"]) == (3, "eager")
+    shapes = [(7, 7), (1, 8), (40, 40), (1, 41)]
+    check_attention(ffi, ring_dump_exe, tmp_path, packets, captured, 3, shapes)
+    # every head of a layer is published before the layer's own LayerStats packet
+    order = [
+        (p["packet_type"], p["name"]) for p in packets if p["name"] == "model.layers.1.self_attn"
+    ]
+    assert order[:4] == [(F.PKT_ATTN_HEAD, "model.layers.1.self_attn")] * 3 + [
+        (F.PKT_LAYER_STATS, "model.layers.1.self_attn")
+    ]
+
+
+def test_deep_mode_without_attention_weights_warns_once(ffi, ring_dump_exe, tmp_path):
+    model = TH.synthetic_tiny_model(seed=0, layers=LAYERS, attn_implementation="sdpa")
+    with pytest.warns(RuntimeWarning, match="returned no attention weights") as caught:
+        tracer, _, packets = traced_packets(
+            ffi, ring_dump_exe, tmp_path, model, lambda: generate(model, 3), mode="deep"
+        )
+    assert len([w for w in caught if "attention weights" in str(w.message)]) == 1
+    assert tracer.errors == [] and tracer.steps == 3
+    assert manifest_of(packets[0])["attn_implementation"] == "sdpa"
+    assert by_type(packets, F.PKT_ATTN_HEAD) == [], "no made-up attention data"
+    attn = [p for p in by_type(packets, F.PKT_LAYER_STATS) if p["name"].endswith(".self_attn")]
+    assert len(attn) == 3 * LAYERS
+    for p in attn:
+        assert p["stats_valid"] & F.STATS_BASIC and not p["stats_valid"] & F.STATS_ATTN_METRICS
+        assert p["attn_total_heads"] == 0
+
+
 # --------------------------------------------------------------------------------------------
 # CUDA
 # --------------------------------------------------------------------------------------------
@@ -483,3 +689,74 @@ def test_cuda_fast_mode_one_copy_and_one_sync_per_step(ffi, ring_dump_exe, tmp_p
             if p is not root:
                 assert p["dtype"] == F.DTYPE_BF16 and p["stats_valid"] & F.STATS_BASIC
                 assert p["sample_count"] == p["numel"] and p["nan_count"] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_cuda_deep_mode_attention_rides_in_the_single_copy(
+    ffi, ring_dump_exe, tmp_path, monkeypatch
+):
+    model = TH.synthetic_tiny_model(seed=0, layers=LAYERS, dtype=torch.bfloat16).to("cuda")
+    plain = generate(model, 3, device="cuda", ids=LONG_PROMPT)
+    syncs = []
+    original = torch.cuda.Stream.synchronize
+
+    def counting(self):
+        syncs.append(1)
+        return original(self)
+
+    monkeypatch.setattr(torch.cuda.Stream, "synchronize", counting)
+    captured, handles = capture_attention(model)
+    try:
+        tracer, traced, packets = traced_packets(
+            ffi,
+            ring_dump_exe,
+            tmp_path,
+            model,
+            lambda: generate(model, 3, device="cuda", ids=LONG_PROMPT),
+            mode="deep",
+        )
+    finally:
+        for h in handles:
+            h.remove()
+    assert torch.equal(plain, traced)
+    assert tracer.syncs == tracer.d2h_copies == len(syncs) == 3, "one sync + one copy per step"
+    assert {p["device_kind"] for p in by_type(packets, F.PKT_LAYER_STATS)} == {F.DEV_CUDA}
+    check_attention(
+        ffi, ring_dump_exe, tmp_path, packets, captured, 4, [(40, 40), (1, 41), (1, 42)]
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("mode", ["fast", "deep"])
+def test_cuda_tracing_adds_no_hidden_syncs(producer, mode):
+    """torch's sync debug mode flags every synchronising CUDA call, also the implicit ones
+    (``.item()``, blocking copies): a traced step makes exactly one, its end-of-step sync."""
+    model = TH.synthetic_tiny_model(seed=0, layers=LAYERS, dtype=torch.bfloat16).to("cuda")
+    ids = torch.tensor(LONG_PROMPT, device="cuda")
+
+    def two_steps():
+        with torch.no_grad():
+            model(ids)
+            model(ids[:, :3])
+
+    def synchronising(fn) -> int:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                fn()
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        return sum("synchronizing CUDA operation" in str(w.message) for w in caught)
+
+    def traced():
+        name = ring_name("sync")
+        with TH.trace_session(model, mode, lib=producer, shm_name=name, strict=True) as tracer:
+            two_steps()
+        assert tracer.steps == tracer.syncs == tracer.d2h_copies == 2
+
+    two_steps()  # lazy initialisation may synchronise once: not counted
+    traced()
+    torch.cuda.synchronize()
+    baseline = synchronising(two_steps)
+    assert synchronising(traced) == baseline + 2, "one synchronisation per step, nothing hidden"

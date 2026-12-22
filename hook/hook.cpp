@@ -736,6 +736,9 @@ int ttrc_publish_attn_tile(const ttrc_attn_tile* tile) {
     const uint32_t q = tile->q_len != 0 ? tile->q_len : tile->rows;
     const uint32_t k = tile->k_len != 0 ? tile->k_len : tile->cols;
     p.aux_u64 = (uint64_t(q) << 32) | k;
+    // A tile that shows fewer rows or columns than its declared source was downsampled, here
+    // or already by the producer (e.g. on the GPU with the same rule).
+    if (q > p.attn_rows || k > p.attn_cols) p.flags |= TTRC_FLAG_ATTN_DOWNSAMPLED;
     p.stats_valid |= TTRC_STATS_ATTN_METRICS;
     p.anomaly_mask = tile->anomaly_mask & TTRC_ANOM_ALL_MASK;
     return publish(p);
