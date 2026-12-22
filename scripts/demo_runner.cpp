@@ -30,7 +30,7 @@ void usage(FILE* out) {
                  "usage: tensortrace_demo [options]\n"
                  "\n"
                  "Deterministic demo producer: a seeded transformer simulation published through\n"
-                 "libtensortrace_hook.so. Watch it with:  tensortrace --session NAME\n"
+                 "libtensortrace_hook.so. Watch it with:  tensortrace attach --session NAME\n"
                  "\n"
                  "  --seed N            random seed (default 42); same seed = same statistics\n"
                  "  --layers N          transformer blocks, 1..64 (default 16)\n"
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
                     o.decode_tokens);
         std::printf("tensortrace-demo: publishing to %s (capacity %u, %u packets per step)\n", ring,
                     ttrc_session_capacity(), per.total());
-        std::printf("tensortrace-demo: watch with:  tensortrace --session %s\n", ring);
+        std::printf("tensortrace-demo: watch with:  tensortrace attach --session %s\n", ring);
         std::fflush(stdout);
     }
 

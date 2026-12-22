@@ -1,13 +1,17 @@
-// tensortrace: the TUI and its subcommands.
+// tensortrace: the TUI and its subcommands (P4.1).
 //
-//   tensortrace [--session NAME] [--from-tail] [--hz N] [--export-dir DIR] [anomaly options]
-//   tensortrace record -o FILE [options]          (src/cli/record.cpp)
+//   tensortrace [attach] [--session NAME] [--from-tail] [--hz N] [--export-dir DIR] [anomaly options]
+//   tensortrace list [--json]                                        (src/cli/list.cpp)
+//   tensortrace record -o FILE [options]                             (src/cli/record.cpp)
 //   tensortrace replay FILE [--speed X] [--paused] [--hz N] [--export-dir DIR] [anomaly options]
-//   tensortrace diff A.ttrc B.ttrc [--format table|json] [gates]  (src/cli/diff.cpp)
+//   tensortrace diff A.ttrc B.ttrc [--format table|json] [gates]     (src/cli/diff.cpp)
 //   tensortrace export FILE [--format perfetto|jsonl|csv] [-o PATH]  (src/cli/export.cpp)
+//   tensortrace demo [--headless] [options] [producer options]       (src/cli/demo.cpp)
+//   tensortrace help [COMMAND], tensortrace --help, tensortrace --version
 //
-// Exit codes: 0 after q, 128 + signal after SIGINT / SIGTERM / SIGHUP, 1 when the terminal
-// cannot be used (or, for replay, the file cannot be read), 2 for invalid arguments.
+// Exit codes: 0 success (q in the TUI), 128 + N after signal N (SIGINT / SIGTERM / SIGHUP) in the
+// TUI, 1 a runtime failure (no terminal, a file that cannot be read or written, a damaged
+// recording, a failed diff gate, a demo producer that failed), 2 invalid arguments.
 #include "cli_common.hpp"
 
 #include "tensortrace/exporters.hpp"
@@ -23,17 +27,20 @@ namespace {
 
 void usage(std::FILE* f) {
     std::fprintf(f,
-                 "usage: tensortrace [options]              attach the TUI to a live session\n"
+                 "usage: tensortrace [attach] [options]     attach the TUI to a live session\n"
+                 "       tensortrace list [--json]          list the sessions in shared memory\n"
                  "       tensortrace record -o FILE [...]   record a live session to a .ttrc file\n"
                  "       tensortrace replay FILE [...]      replay a .ttrc file in the TUI\n"
                  "       tensortrace diff A B [...]         compare two .ttrc files (CI gates)\n"
                  "       tensortrace export FILE [...]      convert a .ttrc file (perfetto, jsonl, csv)\n"
+                 "       tensortrace demo [...]             run the seeded demo producer with the TUI\n"
+                 "       tensortrace help [COMMAND]         this help, or a command's help\n"
                  "\n"
-                 "Attach the six-panel TUI to a live TensorTrace session (shared-memory ring).\n"
-                 "tensortrace record --help, replay --help, diff --help and export --help\n"
-                 "describe the others.\n"
+                 "Without a command (or with attach) the six-panel TUI attaches to a live\n"
+                 "TensorTrace session (shared-memory ring). tensortrace COMMAND --help describes\n"
+                 "the other commands.\n"
                  "\n"
-                 "options:\n"
+                 "attach options:\n"
                  "  --session NAME    ring to attach to, e.g. /tt_1234_0badf00d (default:\n"
                  "                    $TENSORTRACE_SHM_NAME, else the newest live session;\n"
                  "                    the TUI waits until one appears)\n"
@@ -47,7 +54,10 @@ void usage(std::FILE* f) {
                  "%.*s"
                  "\n"
                  "In the TUI press ? for every key. q quits; Ctrl+C, SIGTERM and SIGHUP also\n"
-                 "restore the terminal and exit.\n",
+                 "restore the terminal and exit.\n"
+                 "\n"
+                 "exit codes: 0 success (q), 1 runtime failure (no terminal, an unreadable or\n"
+                 "damaged file, a failed gate), 2 invalid arguments, 128 + N after signal N.\n",
                  int(tt::anomaly_options_help().size()), tt::anomaly_options_help().data());
 }
 
@@ -71,52 +81,6 @@ void replay_usage(std::FILE* f) {
                  "Keys: P play / pause, Right next token, < / > speed, r restart, ? help, q quit.\n"
                  "A damaged file plays up to its last intact record and shows the error.\n",
                  int(tt::anomaly_options_help().size()), tt::anomaly_options_help().data());
-}
-
-// Options shared by the live TUI and replay. Returns true when argv[i] was one of them (and
-// advances i past its value); exits 2 on a missing or invalid value; false for anything else.
-bool view_option(const char* prog, int argc, char** argv, int& i, double& hz, std::string& export_dir,
-                 tt::AnomalyConfig& anomaly, size_t& drift_window) {
-    const std::string_view a = argv[i];
-    const auto value = [&]() -> const char* {
-        if (i + 1 >= argc) {
-            std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
-            std::exit(2);
-        }
-        return argv[++i];
-    };
-    if (a == "--hz") {
-        const char* v = value();
-        if (!tt::cli::parse_real(v, 1.0, 60.0, &hz)) {
-            std::fprintf(stderr, "%s: --hz must be a number from 1 to 60 (got '%s')\n", prog, v);
-            std::exit(2);
-        }
-        return true;
-    }
-    if (a == "--export-dir") {
-        const char* v = value();
-        if (*v == '\0') {
-            std::fprintf(stderr, "%s: --export-dir must not be empty\n", prog);
-            std::exit(2);
-        }
-        export_dir = v;
-        return true;
-    }
-    // The detector's options (all of them take a value).
-    std::string err;
-    const char* v = i + 1 < argc ? argv[i + 1] : "";
-    const int rc = tt::parse_anomaly_option(a, v, anomaly, drift_window, &err);
-    if (rc == 0) return false;
-    if (i + 1 >= argc) {
-        std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
-        std::exit(2);
-    }
-    if (rc < 0) {
-        std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
-        std::exit(2);
-    }
-    ++i;
-    return true;
 }
 
 int attach_main(int argc, char** argv) {
@@ -144,7 +108,8 @@ int attach_main(int argc, char** argv) {
             }
         } else if (a == "--from-tail") {
             o.from_tail = true;
-        } else if (!view_option("tensortrace", argc, argv, i, o.refresh_hz, o.export_dir, o.anomaly, o.drift_window)) {
+        } else if (!tt::cli::view_option("tensortrace", argc, argv, i, o.refresh_hz, o.export_dir, o.anomaly,
+                                          o.drift_window)) {
             std::fprintf(stderr, "tensortrace: unknown argument '%s' (see --help)\n", argv[i]);
             return 2;
         }
@@ -155,6 +120,52 @@ int attach_main(int argc, char** argv) {
 } // namespace
 
 namespace tt::cli {
+
+// Options shared by the live TUI, replay and demo. Returns true when argv[i] was one of them (and
+// advances i past its value); exits 2 on a missing or invalid value; false for anything else.
+bool view_option(const char* prog, int argc, char** argv, int& i, double& hz, std::string& export_dir,
+                 tt::AnomalyConfig& anomaly, size_t& drift_window) {
+    const std::string_view a = argv[i];
+    const auto value = [&]() -> const char* {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    if (a == "--hz") {
+        const char* v = value();
+        if (!parse_real(v, 1.0, 60.0, &hz)) {
+            std::fprintf(stderr, "%s: --hz must be a number from 1 to 60 (got '%s')\n", prog, v);
+            std::exit(2);
+        }
+        return true;
+    }
+    if (a == "--export-dir") {
+        const char* v = value();
+        if (*v == '\0') {
+            std::fprintf(stderr, "%s: --export-dir must not be empty\n", prog);
+            std::exit(2);
+        }
+        export_dir = v;
+        return true;
+    }
+    // The detector's options (all of them take a value).
+    std::string err;
+    const char* v = i + 1 < argc ? argv[i + 1] : "";
+    const int rc = parse_anomaly_option(a, v, anomaly, drift_window, &err);
+    if (rc == 0) return false;
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
+        std::exit(2);
+    }
+    if (rc < 0) {
+        std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
+        std::exit(2);
+    }
+    ++i;
+    return true;
+}
 
 int replay_main(int argc, char** argv) {
     tui::ReplayOptions o;
@@ -201,13 +212,62 @@ int replay_main(int argc, char** argv) {
 
 } // namespace tt::cli
 
-int main(int argc, char** argv) {
-    if (argc >= 2) {
-        const std::string_view cmd = argv[1];
-        if (cmd == "record") return tt::cli::record_main(argc - 1, argv + 1);
-        if (cmd == "replay") return tt::cli::replay_main(argc - 1, argv + 1);
-        if (cmd == "diff") return tt::cli::diff_main(argc - 1, argv + 1);
-        if (cmd == "export") return tt::cli::export_main(argc - 1, argv + 1);
+namespace {
+
+using CommandMain = int (*)(int, char**);
+
+struct Command {
+    std::string_view name;
+    CommandMain run;
+};
+
+constexpr Command kCommands[] = {
+    {"attach", attach_main},           {"list", tt::cli::list_main},     {"record", tt::cli::record_main},
+    {"replay", tt::cli::replay_main},  {"diff", tt::cli::diff_main},     {"export", tt::cli::export_main},
+    {"demo", tt::cli::demo_main},
+};
+
+CommandMain find_command(std::string_view name) {
+    for (const Command& c : kCommands) {
+        if (c.name == name) return c.run;
     }
-    return attach_main(argc, argv);
+    return nullptr;
+}
+
+int unknown_command(const char* name) {
+    std::fprintf(stderr,
+                 "tensortrace: unknown command '%s' (commands: attach, list, record, replay, diff, export, demo, "
+                 "help; see tensortrace --help)\n",
+                 name);
+    return 2;
+}
+
+// tensortrace help [COMMAND]: the top-level help, or COMMAND --help.
+int help_main(int argc, char** argv) {
+    if (argc == 1) {
+        usage(stdout);
+        return 0;
+    }
+    if (argc > 2) {
+        std::fprintf(stderr, "tensortrace help: one COMMAND at most (see tensortrace --help)\n");
+        return 2;
+    }
+    const CommandMain run = find_command(argv[1]);
+    if (run == nullptr) return unknown_command(argv[1]);
+    char help_flag[] = "--help";
+    char* args[] = {argv[1], help_flag, nullptr};
+    return run(2, args);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && argv[1][0] != '-') {
+        const std::string_view cmd = argv[1];
+        if (cmd == "help") return help_main(argc - 1, argv + 1);
+        const CommandMain run = find_command(cmd);
+        if (run == nullptr) return unknown_command(argv[1]);
+        return run(argc - 1, argv + 1);
+    }
+    return attach_main(argc, argv); // no command: attach
 }

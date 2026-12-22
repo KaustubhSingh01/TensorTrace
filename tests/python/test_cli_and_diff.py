@@ -568,6 +568,30 @@ def test_export_jsonl_csv_and_stdout(runs, tt_exe, tmp_path):
     _perfetto((tmp_path / "copy.perfetto.json").read_text(encoding="utf-8"))  # default name
 
 
+def test_export_jsonl_is_strict_json_with_nan(runs, tt_exe, tmp_path):
+    """``tensortrace export --format jsonl`` of the run with one NaN sketch value is RFC 8259
+    JSON: that value is null and the others are exact (the CLI path of the JSONL NaN rule)."""
+
+    def reject(name: str):
+        raise ValueError(f"non-RFC 8259 constant {name}")
+
+    out = tmp_path / "nan.jsonl"
+    r = _export(tt_exe, runs["paths"]["nan"], "--format", "jsonl", "-o", out)
+    assert r.returncode == 0, r.stderr
+    lines = out.read_text(encoding="utf-8").splitlines()
+    objs = [json.loads(line, parse_constant=reject) for line in lines]
+    assert len(objs) == 1 + runs["summaries"]["nan"]["packets"]
+    sk = next(
+        o
+        for o in objs[1:]
+        if o["type"] == "activation_sketch" and o["layer"] == "lm_head" and o["token"] == 2
+    )
+    want = list(runs["b"][("lm_head", 2)])
+    got = sk["sketch"]["values"]
+    assert got[5] is None and sk["sketch"]["nan_count"] == 1
+    assert array("f", got[:5] + got[6:]) == array("f", want[:5] + want[6:])
+
+
 def test_export_refuses_bad_input(runs, tt_exe, tmp_path):
     a = runs["paths"]["a"]
     usage = (

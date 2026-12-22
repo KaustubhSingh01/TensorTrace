@@ -109,6 +109,9 @@ struct SessionInfo {
     bool writer_alive = false; // a producer holds the ring's flock
 };
 
+// The ring `name` ("/tt_..."): false when it does not exist or this user cannot open it; true
+// otherwise, with `error` set when its header does not validate or it cannot be read.
+bool session_info(const std::string& name, SessionInfo* out);
 // Every tt_* object this user can open, newest first (by creation time).
 std::vector<SessionInfo> list_sessions();
 // Name of the newest READY, valid session whose writer is alive; empty if there is none.

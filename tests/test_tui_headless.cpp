@@ -12,6 +12,10 @@
 //     (H1 live wake), resize to 80x24, help overlay, and clean exits on q / SIGTERM / Ctrl+C /
 //     SIGHUP with the terminal restored (alternate screen left)
 //   * scripts/run_demo.sh end to end (when given): attach, q, producer stopped, ring removed.
+//   * the unified command line (P4.1): the command table, help / version, strict argument
+//     errors, `list` (live, stale after SIGKILL, JSON), `demo` in a pty (q at 80x24, SIGTERM,
+//     SIGKILL of the parent, a ring name in use, values the producer rejects) and
+//     `demo --headless` recorded by `record`.
 //
 // usage: test_tui_headless [path/to/tensortrace [path/to/run_demo.sh PRESET]]
 //        (ctest passes all three when the build tree is build/<preset>)
@@ -1906,6 +1910,309 @@ void test_run_demo_script(const std::string& script, const std::string& preset) 
     CHECK(access(ring.c_str(), F_OK) != 0, "the producer is stopped and its ring removed");
 }
 
+// ---- the unified command line (P4.1) ---------------------------------------------------------------
+// Starts a program without a terminal (stdin, stdout and stderr on /dev/null).
+pid_t spawn_quiet(const std::string& path, std::vector<std::string> argv_s) {
+    std::vector<char*> argv;
+    for (auto& a : argv_s) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) { // only async-signal-safe calls until exec
+        const int devnull = open("/dev/null", O_RDWR);
+        dup2(devnull, 0);
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        execv(path.c_str(), argv.data());
+        _exit(127);
+    }
+    return pid;
+}
+
+// The whitespace-separated fields of `tensortrace list`'s row for `name` (empty: not listed).
+std::vector<std::string> list_fields(const std::string& bin, const std::string& name) {
+    std::string out;
+    if (run_captured(bin, {"list"}, &out) != 0) return {};
+    size_t at = 0;
+    while (at < out.size()) {
+        size_t nl = out.find('\n', at);
+        if (nl == std::string::npos) nl = out.size();
+        const std::string line = out.substr(at, nl - at);
+        at = nl + 1;
+        if (line.rfind(name + " ", 0) != 0) continue;
+        std::vector<std::string> f;
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && line[i] == ' ') ++i;
+            const size_t b = i;
+            while (i < line.size() && line[i] != ' ') ++i;
+            if (i > b) f.push_back(line.substr(b, i - b));
+        }
+        return f;
+    }
+    return {};
+}
+
+std::string list_state(const std::string& bin, const std::string& name) {
+    const auto f = list_fields(bin, name);
+    return f.size() >= 3 ? f[1] : std::string();
+}
+
+pid_t list_pid(const std::string& bin, const std::string& name) {
+    const auto f = list_fields(bin, name);
+    return f.size() >= 3 ? pid_t(std::atol(f[2].c_str())) : pid_t(-1);
+}
+
+bool ring_exists(const std::string& name) { return access(("/dev/shm" + name).c_str(), F_OK) == 0; }
+
+// Polls `pred` every 20 ms for up to timeout_ms.
+bool poll_until(const std::function<bool()>& pred, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 20) {
+        if (pred()) return true;
+        usleep(20'000);
+    }
+    return pred();
+}
+
+// "... N packets published" in the demo producer's output, or -1.
+long published_count(const std::string& out) {
+    const size_t at = out.rfind(" packets published");
+    if (at == std::string::npos) return -1;
+    size_t b = at;
+    while (b > 0 && out[b - 1] >= '0' && out[b - 1] <= '9') --b;
+    return b == at ? -1 : std::atol(out.substr(b, at - b).c_str());
+}
+
+void test_cli(const std::string& bin) {
+    std::printf("\n-- the unified command line (P4.1) --\n");
+    if (bin.empty() || access(bin.c_str(), X_OK) != 0) {
+        CHECK(false, "tensortrace binary for the command line tests");
+        return;
+    }
+    const std::string demo_bin = bin.substr(0, bin.rfind('/') + 1) + "tensortrace_demo";
+    std::string out, out2;
+
+    // ---- the command table, help and version ----
+    CHECK(run_captured(bin, {"--help"}, &out) == 0 && has(out, "tensortrace [attach] [options]") &&
+              has(out, "tensortrace list [--json]") && has(out, "tensortrace demo [...]") &&
+              has(out, "tensortrace help [COMMAND]") && has(out, "attach options:") && has(out, "exit codes:"),
+          "--help lists every command, the attach options and the exit codes");
+    CHECK(run_captured(bin, {"help"}, &out2) == 0 && out2 == out, "help prints the same as --help");
+    CHECK(run_captured(bin, {"attach", "--help"}, &out2) == 0 && out2 == out, "attach --help = --help (the default command)");
+    for (const char* c : {"list", "record", "replay", "diff", "export", "demo"}) {
+        const int rc = run_captured(bin, {c, "--help"}, &out);
+        CHECK(rc == 0 && has(out, std::string("usage: tensortrace ") + c), std::string(c) + " --help exits 0 with its usage");
+        CHECK(run_captured(bin, {"help", c}, &out2) == 0 && out2 == out, std::string("help ") + c + " = " + c + " --help");
+    }
+    CHECK(run_captured(bin, {"--version"}, &out) == 0 && has(out, "tensortrace " + std::string(tt::library_version())),
+          "--version prints the version");
+
+    // ---- strict validation: every missing, invalid or unknown argument exits 2 with a reason ----
+    struct Bad {
+        std::vector<std::string> args;
+        std::string message;
+    };
+    const std::vector<Bad> bad = {
+        {{"bogus"}, "unknown command 'bogus'"},
+        {{""}, "unknown command ''"},
+        {{"help", "bogus"}, "unknown command 'bogus'"},
+        {{"help", "list", "demo"}, "one COMMAND at most"},
+        {{"--bogus"}, "unknown argument '--bogus'"},
+        {{"attach", "--bogus"}, "unknown argument '--bogus'"},
+        {{"attach", "--session"}, "--session needs a value"},
+        {{"attach", "--session", "/bad name"}, "invalid --session"},
+        {{"attach", "--hz", "0"}, "--hz must be"},
+        {{"attach", "--anomaly-z"}, "--anomaly-z needs a value"},
+        {{"list", "--bogus"}, "unknown argument '--bogus'"},
+        {{"list", "extra"}, "unknown argument 'extra'"},
+        {{"record"}, "-o FILE is required"},
+        {{"replay"}, "FILE is required"},
+        {{"diff", "a.ttrc"}, "two .ttrc files are needed"},
+        {{"export"}, "FILE is required"},
+        {{"demo", "--seed"}, "--seed needs a value"},
+        {{"demo", "--name"}, "--name needs a value"},
+        {{"demo", "--name", "/bad name"}, "invalid --name"},
+        {{"demo", "--bogus"}, "unknown argument '--bogus'"},
+        {{"demo", "--hz", "100"}, "--hz must be"},
+        {{"demo", "--headless", "--hz", "5"}, "need the TUI"},
+        {{"demo", "--headless", "--seed", "x"}, "invalid value for --seed"}, // the producer's own check
+    };
+    for (const Bad& b : bad) {
+        const int rc = run_captured(bin, b.args, &out);
+        std::string shown;
+        for (const std::string& a : b.args) shown += " '" + a + "'";
+        CHECK(rc == 2 && has(out, b.message),
+              "tensortrace" + shown + " exits 2: " + b.message + " (got " + std::to_string(rc) + ")");
+    }
+    CHECK(run_captured(bin, {"demo"}, &out) == 1 && has(out, "needs a terminal") && has(out, "--headless"),
+          "demo without a terminal exits 1 before starting a producer and points to --headless");
+
+    // ---- list: a live producer, the same ring after SIGKILL (stale), JSON, then gone ----
+    CHECK(run_captured(bin, {"list", "--json"}, &out) == 0 && tt::json_is_valid(out), "list --json is valid JSON");
+    const std::string name = unique_name("cli_list");
+    const pid_t prod = spawn_quiet(demo_bin, {demo_bin, "--name", name, "--tokens-per-s", "50", "--quiet"});
+    CHECK(prod > 0, "start a demo producer on " + name);
+    const bool live = prod > 0 && poll_until([&] { return list_state(bin, name) == "live"; }, 60'000);
+    CHECK(live && list_pid(bin, name) == prod, "list shows the ring as live with the producer's pid");
+    CHECK(run_captured(bin, {"list", "--json"}, &out) == 0 && tt::json_is_valid(out) &&
+              has(out, "{\"name\":\"" + name + "\",\"state\":\"live\",\"producer_pid\":" + std::to_string(prod) +
+                           ",\"writer_alive\":true,"),
+          "list --json: the live ring with its pid");
+    if (prod > 0) {
+        kill(prod, SIGKILL);
+        int st = 0;
+        waitpid(prod, &st, 0);
+    }
+    const auto stale = list_fields(bin, name);
+    std::string stale_line;
+    for (const std::string& f : stale) stale_line += f + " ";
+    CHECK(stale.size() >= 3 && stale[1] == "stale" && has(stale_line, "the producer is gone"),
+          "after SIGKILL the ring is listed as stale: " + stale_line);
+    CHECK(run_captured(bin, {"list", "--json"}, &out) == 0 &&
+              has(out, "{\"name\":\"" + name + "\",\"state\":\"stale\"") && has(out, "\"writer_alive\":false"),
+          "list --json: stale, writer not alive");
+    shm_unlink(name.c_str());
+    CHECK(list_fields(bin, name).empty(), "an unlinked ring is no longer listed");
+}
+
+// tensortrace demo: the producer and the TUI in one command.
+void test_demo_command(const std::string& bin) {
+    std::printf("\n-- tensortrace demo (P4.1) --\n");
+    if (bin.empty() || access(bin.c_str(), X_OK) != 0) {
+        CHECK(false, "tensortrace binary for demo");
+        return;
+    }
+    const std::string demo_bin = bin.substr(0, bin.rfind('/') + 1) + "tensortrace_demo";
+    const int attach_ms = 60'000; // sanitizer builds start slowly
+
+    // ---- q at 80x24 ----
+    {
+        Child c;
+        const bool spawned = spawn_pty(bin, {"demo", "--tokens-per-s", "25"}, 80, 24, &c);
+        CHECK(spawned, "spawn tensortrace demo in an 80x24 pty");
+        if (spawned) {
+            const std::string ring = "/tt_demo_" + std::to_string(c.pid);
+            const bool up = wait_for(&c, [&] {
+                return has(c.tail, "ATTACHED") && has(c.tail, "TOPOLOGY") && has(c.tail, "FLAME");
+            }, attach_ms);
+            CHECK(up, "the producer starts and the TUI attaches to its ring at 80x24");
+            const pid_t producer = list_pid(bin, ring);
+            CHECK(list_state(bin, ring) == "live" && producer > 0 && producer != c.pid,
+                  "list shows " + ring + " as live, written by a separate producer process");
+            if (up) {
+                wait_for(&c, [&] { return last_token(c.tail) >= 3; }, 20'000);
+                CHECK(last_token(c.tail) >= 3, "tokens advance (" + std::to_string(last_token(c.tail)) + ")");
+                (void)!write(c.fd, "q", 1);
+                const bool gone = wait_exit(&c, 30'000);
+                CHECK(gone && exit_code(c) == 0, "q ends the demo with status 0 (got " + std::to_string(exit_code(c)) + ")");
+                CHECK(restored_after_last_frame(c.tail), "the terminal is restored");
+                CHECK(no_sanitizer_report(c.tail), "no sanitizer report from the demo or the TUI");
+            }
+            kill_child(&c);
+            CHECK(!ring_exists(ring), "the ring is removed");
+            CHECK(producer <= 0 || (kill(producer, 0) != 0 && errno == ESRCH), "the producer was stopped and reaped");
+        }
+    }
+
+    // ---- SIGTERM: 128 + 15, the producer stopped, the ring removed ----
+    {
+        Child c;
+        if (spawn_pty(bin, {"demo", "--tokens-per-s", "25"}, 120, 40, &c)) {
+            const std::string ring = "/tt_demo_" + std::to_string(c.pid);
+            const bool up = wait_for(&c, [&] { return has(c.tail, "ATTACHED"); }, attach_ms);
+            const pid_t producer = list_pid(bin, ring);
+            kill(c.pid, SIGTERM);
+            const bool gone = wait_exit(&c, 30'000);
+            CHECK(up && gone && exit_code(c) == 128 + SIGTERM,
+                  "SIGTERM ends the demo with status 143 (got " + std::to_string(exit_code(c)) + ")");
+            CHECK(restored_after_last_frame(c.tail), "the terminal is restored after SIGTERM");
+            kill_child(&c);
+            CHECK(!ring_exists(ring) && (producer <= 0 || kill(producer, 0) != 0),
+                  "after SIGTERM the producer is stopped and its ring removed");
+        }
+    }
+
+    // ---- SIGKILL of tensortrace demo: the kernel sends the producer SIGTERM (PDEATHSIG) ----
+    {
+        Child c;
+        if (spawn_pty(bin, {"demo", "--tokens-per-s", "25"}, 120, 40, &c)) {
+            const std::string ring = "/tt_demo_" + std::to_string(c.pid);
+            const bool up = wait_for(&c, [&] { return has(c.tail, "ATTACHED"); }, attach_ms) && ring_exists(ring);
+            kill_child(&c); // SIGKILL: no cleanup code of tensortrace runs
+            CHECK(up && poll_until([&] { return !ring_exists(ring); }, 20'000),
+                  "SIGKILL of tensortrace demo: the orphaned producer gets SIGTERM, closes and removes its ring");
+        }
+    }
+
+    // ---- a ring name held by a live producer is refused before anything starts ----
+    {
+        const std::string name = unique_name("busy");
+        const pid_t prod = spawn_quiet(demo_bin, {demo_bin, "--name", name, "--tokens-per-s", "50", "--quiet"});
+        const bool live = prod > 0 && poll_until([&] { return list_state(bin, name) == "live"; }, attach_ms);
+        Child c;
+        const bool spawned = live && spawn_pty(bin, {"demo", "--name", name}, 120, 40, &c);
+        const bool done = spawned && wait_exit(&c, 30'000);
+        CHECK(done && exit_code(c) == 1 && has(c.tail, "is in use by a live producer (pid " + std::to_string(prod) + ")"),
+              "demo --name of a live session exits 1 and names its producer");
+        kill_child(&c);
+        if (prod > 0) {
+            kill(prod, SIGTERM);
+            int st = 0;
+            waitpid(prod, &st, 0);
+        }
+        CHECK(!ring_exists(name), "the other producer still owned its ring (removed on its own SIGTERM)");
+    }
+
+    // ---- a value the producer rejects: its message and exit 2, before the TUI starts ----
+    {
+        Child c;
+        const bool done = spawn_pty(bin, {"demo", "--layers", "0"}, 120, 40, &c) && wait_exit(&c, attach_ms);
+        CHECK(done && exit_code(c) == 2 && has(c.tail, "tensortrace_demo:") && has(c.tail, "before it created") &&
+                  !has(c.tail, "TOPOLOGY") && !ring_exists("/tt_demo_" + std::to_string(c.pid)),
+              "demo --layers 0: the producer's message, exit 2, no TUI and no ring");
+        kill_child(&c);
+    }
+
+    // ---- --headless: only the producer, recorded by tensortrace record ----
+    {
+        char dirbuf[96];
+        std::snprintf(dirbuf, sizeof dirbuf, "/dev/shm/tensortrace-demo-test-%d", int(getpid()));
+        const std::string dir = dirbuf;
+        CHECK(mkdir(dir.c_str(), 0700) == 0, "private test directory on tmpfs");
+        const std::string run = dir + "/headless.ttrc";
+        const std::string name = unique_name("headless");
+        Child d;
+        const bool spawned = spawn_pty(bin,
+                                       {"demo", "--headless", "--name", name, "--requests", "1", "--decode-tokens", "30",
+                                        "--tokens-per-s", "10", "--capacity", "8192"},
+                                       120, 40, &d);
+        const bool ring = spawned && wait_for(&d, [&] { return ring_exists(name); }, attach_ms);
+        CHECK(ring, "demo --headless creates its ring " + name);
+        Child r;
+        const bool recording = ring && spawn_pty(bin, {"record", "--session", name, "-o", run, "--json"}, 120, 40, &r) &&
+                               wait_for(&r, [&] { return has(r.tail, "recording " + name); }, attach_ms);
+        CHECK(recording, "record attaches to the headless producer");
+        const bool demo_done = spawned && wait_exit(&d, 60'000);
+        const long published = published_count(d.tail);
+        CHECK(demo_done && exit_code(d) == 0 && has(d.tail, "publishing to " + name) && published > 0,
+              "demo --headless runs its request in the foreground and exits 0 (" + std::to_string(published) +
+                  " packets published)");
+        const bool rec_done = recording && wait_exit(&r, attach_ms);
+        tt::TtrcStatus end = tt::TtrcStatus::IoError;
+        tt::RunManifest m;
+        const auto packets = read_ttrc(run, &end, &m);
+        CHECK(rec_done && exit_code(r) == 0 && has(r.tail, "\"stopped\":\"closed\"") && has(r.tail, "\"dropped\":0"),
+              "record stops when the producer closes its session, 0 dropped");
+        CHECK(end == tt::TtrcStatus::End && long(packets.size()) == published && m.model_id == "tensortrace-demo/sim-16L",
+              "the recording holds every published packet (" + std::to_string(packets.size()) + ")");
+        CHECK(no_sanitizer_report(d.tail) && no_sanitizer_report(r.tail), "no sanitizer report from demo or record");
+        kill_child(&d);
+        kill_child(&r);
+        std::remove(run.c_str());
+        CHECK(rmdir(dir.c_str()) == 0 && !ring_exists(name), "nothing left behind");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1931,6 +2238,8 @@ int main(int argc, char** argv) {
     test_determinism();
     test_live_binary(argc > 1 ? argv[1] : "");
     test_record_replay(argc > 1 ? argv[1] : "");
+    test_cli(argc > 1 ? argv[1] : "");
+    test_demo_command(argc > 1 ? argv[1] : "");
     if (argc > 3) test_run_demo_script(argv[2], argv[3]);
 
     std::printf("\n=== %d passed  %d failed ===\n\n", pass, fail);

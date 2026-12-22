@@ -135,7 +135,8 @@ add_library(tensortrace_tui STATIC
 target_link_libraries(tensortrace_tui PUBLIC tensortrace_core ftxui::screen ftxui::dom ftxui::component)
 tensortrace_set_warnings(tensortrace_tui)
 
-add_executable(tensortrace src/cli/main.cpp src/cli/record.cpp src/cli/diff.cpp src/cli/export.cpp)
+add_executable(tensortrace src/cli/main.cpp src/cli/list.cpp src/cli/record.cpp src/cli/diff.cpp
+                           src/cli/export.cpp src/cli/demo.cpp)
 target_link_libraries(tensortrace PRIVATE tensortrace_tui)
 set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace)

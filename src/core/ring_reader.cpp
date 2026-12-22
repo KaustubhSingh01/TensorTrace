@@ -235,6 +235,55 @@ bool writer_alive(int fd) noexcept {
     return true;
 }
 
+bool session_info(const std::string& name, SessionInfo* out) {
+    SessionInfo info;
+    info.name = name;
+    if (!is_valid_shm_name(name)) return false;
+    const int fd = shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (errno == EACCES || errno == ENOENT) return false; // another user's ring / none
+        info.error = errno_text(errno);
+        *out = std::move(info);
+        return true;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        info.error = errno_text(errno);
+        close(fd);
+        *out = std::move(info);
+        return true;
+    }
+    info.size_bytes = uint64_t(st.st_size);
+    if (info.size_bytes < kHeaderSize) {
+        info.error = std::string(header_check_str(HeaderCheck::TooSmall));
+        close(fd);
+        *out = std::move(info);
+        return true;
+    }
+    void* m = mmap(nullptr, kHeaderSize, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        info.error = errno_text(errno);
+        close(fd);
+        *out = std::move(info);
+        return true;
+    }
+    const auto* hdr = static_cast<const RingHeader*>(m);
+    info.state = hdr->header_state.load(std::memory_order_acquire);
+    const HeaderFields f = header_fields(hdr);
+    const HeaderCheck check = validate_header_fields(f, info.size_bytes);
+    if (check != HeaderCheck::Ok) info.error = std::string(header_check_str(check));
+    info.producer_pid = hdr->producer_pid;
+    info.epoch = hdr->producer_epoch;
+    info.capacity = f.capacity;
+    info.created_real_ns = hdr->created_real_ns;
+    info.write_head = hdr->write_head.load(std::memory_order_acquire);
+    munmap(m, kHeaderSize);
+    info.writer_alive = writer_alive(fd);
+    close(fd);
+    *out = std::move(info);
+    return true;
+}
+
 std::vector<SessionInfo> list_sessions() {
     std::vector<SessionInfo> out;
     DIR* dir = opendir(kShmDir);
@@ -243,50 +292,7 @@ std::vector<SessionInfo> list_sessions() {
         const std::string_view entry(e->d_name);
         if (entry.substr(0, 3) != "tt_") continue;
         SessionInfo info;
-        info.name = "/" + std::string(entry);
-        if (!is_valid_shm_name(info.name)) continue;
-        const int fd = shm_open(info.name.c_str(), O_RDONLY | O_CLOEXEC, 0);
-        if (fd < 0) {
-            if (errno == EACCES || errno == ENOENT) continue; // another user's ring / vanished
-            info.error = errno_text(errno);
-            out.push_back(std::move(info));
-            continue;
-        }
-        struct stat st{};
-        if (fstat(fd, &st) != 0) {
-            info.error = errno_text(errno);
-            close(fd);
-            out.push_back(std::move(info));
-            continue;
-        }
-        info.size_bytes = uint64_t(st.st_size);
-        if (info.size_bytes < kHeaderSize) {
-            info.error = std::string(header_check_str(HeaderCheck::TooSmall));
-            close(fd);
-            out.push_back(std::move(info));
-            continue;
-        }
-        void* m = mmap(nullptr, kHeaderSize, PROT_READ, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) {
-            info.error = errno_text(errno);
-            close(fd);
-            out.push_back(std::move(info));
-            continue;
-        }
-        const auto* hdr = static_cast<const RingHeader*>(m);
-        info.state = hdr->header_state.load(std::memory_order_acquire);
-        const HeaderFields f = header_fields(hdr);
-        const HeaderCheck check = validate_header_fields(f, info.size_bytes);
-        if (check != HeaderCheck::Ok) info.error = std::string(header_check_str(check));
-        info.producer_pid = hdr->producer_pid;
-        info.epoch = hdr->producer_epoch;
-        info.capacity = f.capacity;
-        info.created_real_ns = hdr->created_real_ns;
-        info.write_head = hdr->write_head.load(std::memory_order_acquire);
-        munmap(m, kHeaderSize);
-        info.writer_alive = writer_alive(fd);
-        close(fd);
-        out.push_back(std::move(info));
+        if (session_info("/" + std::string(entry), &info)) out.push_back(std::move(info));
     }
     closedir(dir);
     std::stable_sort(out.begin(), out.end(), [](const SessionInfo& a, const SessionInfo& b) {

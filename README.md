@@ -46,7 +46,36 @@ unzip TensorTrace.zip && cd TensorTrace
 ./scripts/run_tests.sh
 
 # run the demo (seeded 16-layer simulator + live six-panel TUI, no GPU needed; q quits)
-./scripts/run_demo.sh
+./scripts/run_demo.sh          # = ./build/release/bin/tensortrace demo
+```
+
+### The `tensortrace` command
+
+| Command | What it does |
+|---------|--------------|
+| `tensortrace [attach] [--session NAME]` | The six-panel TUI on a live session (the newest one, or NAME); the default command |
+| `tensortrace list [--json]` | The sessions in shared memory: live, stale (its producer died), closing, starting or invalid |
+| `tensortrace demo [--headless]` | The seeded demo producer and the TUI in one command; `--headless` runs only the producer |
+| `tensortrace record -o FILE` | Records a live session to a `.ttrc` file |
+| `tensortrace replay FILE` | Plays a recording into the TUI |
+| `tensortrace diff A B` | Compares two recordings, with regression gates for CI |
+| `tensortrace export FILE` | Converts a recording to Perfetto JSON, JSONL or CSV |
+| `tensortrace help [COMMAND]` | Help; every command also takes `--help` |
+
+Exit codes: 0 success (q in the TUI), 1 a runtime failure (no terminal, an unreadable or damaged
+file, a failed gate, a demo producer that failed), 2 invalid arguments, 128 + N after signal N.
+`tensortrace demo` starts `tensortrace_demo` (installed next to `tensortrace`) on
+`/tt_demo_<pid>` and, when the TUI exits (q, Ctrl+C, SIGTERM, SIGHUP), stops it and removes its
+ring; if `tensortrace` itself is killed, the kernel sends the producer SIGTERM and it closes and
+removes its ring. `--headless` runs the producer alone in the foreground, on `--name` or the
+producer's own `/tt_<pid>_<epoch>` name (printed at start), so it can be recorded from a second
+terminal:
+
+```bash
+# terminal 1: waits for the session, then records until its producer closes it
+./build/release/bin/tensortrace record --session /tt_demo -o demo.ttrc
+# terminal 2: two seeded requests, no TUI
+./build/release/bin/tensortrace demo --headless --name /tt_demo --requests 2
 ```
 
 ### With a real llama.cpp model
@@ -266,12 +295,12 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
 | `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
 | `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
-| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp`, `src/cli/export.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files; `diff` of two recordings; `export` to Perfetto / JSONL / CSV |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/list.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp`, `src/cli/export.cpp`, `src/cli/demo.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; the command table (`attach`, `list`, `record`, `replay`, `diff`, `export`, `demo`, `help`); `list` of the sessions in shared memory; `record` and `replay` of `.ttrc` files; `diff` of two recordings; `export` to Perfetto / JSONL / CSV; `demo` runs the demo producer under the TUI |
 | `src/core/diff.cpp` | Cross-run diff: alignment by (phase, token, layer), exact sketch metrics, regression gates, JSON and table reports |
 | `src/core/perfetto.cpp` | Perfetto / Chrome Trace Event export: call trees rebuilt from completion order and depth, exact-nanosecond nesting, anomaly instants, latency counters, run metadata |
 | `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
-| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end |
+| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end, the command line (help, every argument error, `list` live / stale / JSON, `demo` in a pty on q / SIGTERM / SIGKILL, `demo --headless` recorded) |
 | `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
 | `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
 | `tests/test_perfetto.cpp` | Perfetto export tests: every document against Perfetto's importer rules, exact layouts, clipping and orphans, anomaly verdicts equal to a `SessionState`'s, metadata, hostile input, the memory guard |

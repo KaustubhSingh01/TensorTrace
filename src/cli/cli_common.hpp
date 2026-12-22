@@ -1,8 +1,11 @@
 // Helpers and entry points shared by the tensortrace subcommands (src/cli/*.cpp).
 #pragma once
 
+#include "tensortrace/anomaly.hpp"
+
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -51,10 +54,18 @@ inline bool parse_count(const char* s, uint64_t lo, uint64_t hi, uint64_t* out) 
     return true;
 }
 
+// Options shared by the live TUI, replay and demo (src/cli/main.cpp): --hz, --export-dir and the
+// anomaly detector's options. Returns true when argv[i] was one of them (and advances i past its
+// value); exits 2 on a missing or invalid value; false for anything else.
+bool view_option(const char* prog, int argc, char** argv, int& i, double& hz, std::string& export_dir,
+                 AnomalyConfig& anomaly, size_t& drift_window);
+
 // Subcommands; argv[0] is the subcommand's name. Return the process exit code.
+int list_main(int argc, char** argv);
 int record_main(int argc, char** argv);
 int replay_main(int argc, char** argv);
 int diff_main(int argc, char** argv);
 int export_main(int argc, char** argv);
+int demo_main(int argc, char** argv);
 
 } // namespace tt::cli
