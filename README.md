@@ -45,7 +45,7 @@ unzip TensorTrace.zip && cd TensorTrace
 # run tests — must see: 15 passed  0 failed
 ./scripts/run_tests.sh
 
-# run the demo (fake 8-layer transformer + live TUI, no GPU needed)
+# run the demo (seeded 16-layer simulator + live six-panel TUI, no GPU needed; q quits)
 ./scripts/run_demo.sh
 ```
 
@@ -58,7 +58,7 @@ unzip TensorTrace.zip && cd TensorTrace
 install_ggml_hook(ctx);
 
 # in a second terminal:
-./build/bin/tensortrace
+./build/release/bin/tensortrace
 ```
 
 ### From Python
@@ -69,17 +69,30 @@ v2. Python producers call `libtensortrace_hook.so` through the verified ctypes b
 
 ## TUI controls
 
-| Key | Panel | Action |
+Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
+are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a tab strip.
+`?` shows this table inside the TUI.
+
+| Key | Where | Action |
 |-----|-------|--------|
-| `Tab` | Global | Cycle focus between panels |
-| `Q` | Global | Quit |
-| `E` | Global | Toggle JSONL export → `/tmp/tensortrace.jsonl` |
-| `j` / `k` | Topology | Navigate layer tree |
-| `Space` | Topology | Expand/collapse node; pin leaf layer to Metrics + Attn |
-| `↑` / `↓` | Stream | Scroll packet history |
-| `n` / `p` | Attention | Next / previous attention head |
-| `h j k l` | Attention | Pan the attention matrix viewport |
-| `F` | Attention | Toggle fullscreen attention panel |
+| `q` | global | Quit (Ctrl+C, SIGTERM and SIGHUP also exit cleanly) |
+| `?` | global | Show / hide the key help |
+| `Tab` / `Shift+Tab` | global | Next / previous panel |
+| `1` .. `6` | global | Jump to a panel |
+| `f` | global | Zoom the focused panel to the whole screen |
+| `Esc` | global | Close help, cancel A/B picking, leave zoom, clear selection |
+| `c` | global | Compare two packets: pick A then B with `Enter` |
+| `e` | global | Start / stop the JSONL export (private file) |
+| `v` | global | Start / stop the CSV export (private file) |
+| `n` / `p` | global | Next / previous attention head (when several are traced) |
+| `[` / `]` | global | Older / newer attention token; `]` at the newest follows live |
+| `s` | global | Flame scope: window, last token, session |
+| `j` / `k`, `Down` / `Up` | lists | Move the cursor |
+| `PgDn` / `PgUp` | lists | Move one page |
+| `Home` / `End` | lists | First / last row; STREAM: `Home` follows live |
+| `Enter` | lists | Select the layer or packet (A / B while comparing) |
+| `Space` | topology | Fold / unfold the node under the cursor |
+| `+` / `-` | topology | Unfold / fold every node |
 
 ## File map
 
@@ -88,9 +101,10 @@ v2. Python producers call `libtensortrace_hook.so` through the verified ctypes b
 | `include/shm_protocol.hpp` | Shared data contract: `LayerPacket`, `RingBuffer`, enums, helper strings |
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
 | `src/ggml_bridge.cpp` | Wires llama.cpp's `llama_set_eval_callback` into the hook |
-| `src/tui_app.cpp` → `tensortrace` | Five-panel TUI built with ftxui |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
-| `scripts/demo_runner.cpp` | Fake 8-layer transformer — realistic timing, causal attention, deliberate anomalies |
+| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty |
+| `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 

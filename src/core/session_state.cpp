@@ -97,6 +97,7 @@ SessionState::SessionState(SessionLimits limits) : limits_(limits) {
     limits_.token_capacity = std::max<size_t>(limits_.token_capacity, 1);
     limits_.window_tokens = std::max<size_t>(limits_.window_tokens, 1);
     limits_.attention_tiles = std::max<size_t>(limits_.attention_tiles, 1);
+    limits_.prefill_keep_tiles = std::min(limits_.prefill_keep_tiles, limits_.attention_tiles / 2);
     limits_.topology_nodes = std::max<size_t>(limits_.topology_nodes, 1);
 }
 
@@ -594,8 +595,8 @@ void SessionState::ingest_attention(const PacketPayload& p, int32_t layer) {
     }
     AttnKey key{layers_[size_t(layer)].name, p.token_index, p.attn_head_idx};
     attn_.insert_or_assign(key, std::move(t));
-    attn_order_.emplace_back(key, p.packet_id);
     latest_attn_ = key;
+    if (!(p.phase == TTRC_PHASE_PREFILL && keep_prefill_tile(key, p.packet_id))) attn_order_.emplace_back(key, p.packet_id);
     while (attn_.size() > limits_.attention_tiles && !attn_order_.empty()) {
         const auto& front = attn_order_.front();
         const auto f = attn_.find(front.first);
@@ -605,11 +606,37 @@ void SessionState::ingest_attention(const PacketPayload& p, int32_t layer) {
     if (attn_order_.size() > 4 * limits_.attention_tiles + 16) compact_attn_order();
 }
 
+bool SessionState::keep_prefill_tile(const AttnKey& key, uint64_t packet_id) {
+    if (limits_.prefill_keep_tiles == 0) return false;
+    auto [it, fresh] = prefill_keep_.try_emplace(key.layer);
+    PrefillKeep& k = it->second;
+    if (fresh) {
+        k.token_index = key.token_index;
+    } else if (key.token_index > k.token_index) {
+        // A newer prefill of this layer: the previous one becomes evictable, before anything else.
+        for (auto e = k.tiles.rbegin(); e != k.tiles.rend(); ++e) attn_order_.push_front(std::move(*e));
+        prefill_kept_ -= k.tiles.size();
+        k.tiles.clear();
+        k.token_index = key.token_index;
+    } else if (key.token_index < k.token_index) {
+        return false; // an older prefill arriving late is evicted like any other tile
+    }
+    if (prefill_kept_ >= limits_.prefill_keep_tiles) return false;
+    k.tiles.emplace_back(key, packet_id);
+    ++prefill_kept_;
+    return true;
+}
+
 void SessionState::compact_attn_order() {
-    // Entries for overwritten keys are stale; rebuild the eviction order from the live tiles.
+    // Entries for overwritten keys are stale; rebuild the eviction order from the live tiles
+    // that are not kept as the newest prefill of their layer.
+    std::set<std::pair<AttnKey, uint64_t>> kept;
+    for (const auto& [layer, k] : prefill_keep_) kept.insert(k.tiles.begin(), k.tiles.end());
     std::vector<std::pair<uint64_t, const AttnKey*>> live;
     live.reserve(attn_.size());
-    for (const auto& [k, t] : attn_) live.emplace_back(t.packet_id, &k);
+    for (const auto& [k, t] : attn_) {
+        if (kept.count({k, t.packet_id}) == 0) live.emplace_back(t.packet_id, &k);
+    }
     std::sort(live.begin(), live.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::deque<std::pair<AttnKey, uint64_t>> order;
     for (const auto& [id, k] : live) order.emplace_back(*k, id);

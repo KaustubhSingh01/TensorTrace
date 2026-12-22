@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -37,6 +38,9 @@ struct SessionLimits {
     size_t token_capacity = 1024;   // TokenBoundary records
     size_t window_tokens = 16;      // W of the rolling per-token window
     size_t attention_tiles = 2048;  // cached tiles (oldest evicted first)
+    // Newest prefill tiles of each layer kept out of the eviction order (at most
+    // attention_tiles / 2), so a prompt heatmap survives long decodes; 0 = strict arrival order.
+    size_t prefill_keep_tiles = 0;
     size_t topology_nodes = 1u << 18; // memory guard against hostile producers, not a model limit
 };
 
@@ -306,6 +310,7 @@ private:
     std::vector<const MetricSample*> window_samples(const LayerSummary& l, size_t windows_back) const;
     std::pair<uint64_t, uint8_t> reference_token() const noexcept; // (token, phase) flame scopes end at
     void compact_attn_order();
+    bool keep_prefill_tile(const AttnKey& key, uint64_t packet_id);
 
     SessionLimits limits_;
     bool has_epoch_ = false;
@@ -348,6 +353,14 @@ private:
     std::map<AttnKey, AttnTile> attn_;
     std::deque<std::pair<AttnKey, uint64_t>> attn_order_; // (key, packet id) in arrival order
     std::optional<AttnKey> latest_attn_;
+    // The newest prefill tiles of each layer stay out of attn_order_, so the causal prompt heatmap
+    // survives long decodes. A newer prefill of the layer makes them evictable first.
+    struct PrefillKeep {
+        uint64_t token_index = 0;
+        std::vector<std::pair<AttnKey, uint64_t>> tiles; // (key, packet id)
+    };
+    std::unordered_map<std::string, PrefillKeep> prefill_keep_;
+    size_t prefill_kept_ = 0; // entries in prefill_keep_, at most limits_.prefill_keep_tiles
 
     std::deque<AnomalyEvent> anomalies_;
     uint64_t anomaly_total_ = 0;

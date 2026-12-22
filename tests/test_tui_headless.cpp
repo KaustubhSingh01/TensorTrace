@@ -1,0 +1,1407 @@
+// Headless TUI tests (P1.6).
+//   * layout modes and the terminal-safe text helpers (display_safe against injection)
+//   * all six panels rendered offscreen on an empty session, a demo session (seeded simulator
+//     -> real shared-memory ring -> ShmReader -> SessionState) and hostile / edge packets, at
+//     sizes from 200x60 down to 1x1, every focus, zoomed and with the help overlay
+//   * heatmap semantics: causal prefill tile (upper triangle empty), 1xK decode bars with the
+//     sink column 0 highlighted
+//   * every key in the help table has an effect (no dead keybindings), compare A/B flow,
+//     head switching only when several heads are traced (L2)
+//   * seeded determinism of the demo simulator (S3-4)
+//   * the real `tensortrace` binary in a pseudo-terminal: attach, redraws without any input
+//     (H1 live wake), resize to 80x24, help overlay, and clean exits on q / SIGTERM / Ctrl+C /
+//     SIGHUP with the terminal restored (alternate screen left)
+//   * scripts/run_demo.sh end to end (when given): attach, q, producer stopped, ring removed.
+//
+// usage: test_tui_headless [path/to/tensortrace [path/to/run_demo.sh PRESET]]
+//        (ctest passes all three when the build tree is build/<preset>)
+#include "tensortrace/c_api.h"
+#include "tensortrace/demo_sim.hpp"
+#include "tensortrace/exporters.hpp"
+#include "tensortrace/protocol.hpp"
+#include "tensortrace/reader.hpp"
+#include "tensortrace/session_state.hpp"
+#include "tensortrace/tui.hpp"
+
+#include <ftxui/component/event.hpp>
+#include <ftxui/dom/elements.hpp>
+#include <ftxui/dom/node.hpp>
+#include <ftxui/screen/color.hpp>
+#include <ftxui/screen/screen.hpp>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern char** environ;
+
+static int pass = 0, fail = 0;
+#define CHECK(cond, msg)                                                                     \
+    do {                                                                                     \
+        if (cond) {                                                                          \
+            std::printf("  PASS  %s\n", std::string(msg).c_str());                           \
+            pass++;                                                                          \
+        } else {                                                                             \
+            std::printf("  FAIL  %s  (line %d)\n", std::string(msg).c_str(), __LINE__);      \
+            fail++;                                                                          \
+        }                                                                                    \
+    } while (0)
+
+namespace {
+
+namespace tui = tt::tui;
+using ftxui::Color;
+using ftxui::Event;
+
+template <typename T> T make() {
+    T s{};
+    s.struct_size = sizeof(T);
+    s.abi_version = TTRC_ABI_VERSION;
+    return s;
+}
+
+std::string unique_name(const char* stem) {
+    static int counter = 0;
+    return "/tt_" + std::string(stem) + "_" + std::to_string(getpid()) + "_" + std::to_string(++counter);
+}
+
+// ---- rendering helpers -----------------------------------------------------------------------
+ftxui::Screen draw(const ftxui::Element& e, int w, int h) {
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(w), ftxui::Dimension::Fixed(h));
+    ftxui::Render(screen, e);
+    return screen;
+}
+
+std::string line_of(const ftxui::Screen& s, int y) {
+    std::string line;
+    for (int x = 0; x < s.dimx(); ++x) line += s.PixelAt(x, y).character;
+    return line;
+}
+
+std::string text_of(const ftxui::Screen& s) {
+    std::string out;
+    for (int y = 0; y < s.dimy(); ++y) {
+        out += line_of(s, y);
+        out += '\n';
+    }
+    return out;
+}
+
+bool has(const std::string& hay, std::string_view needle) { return hay.find(needle) != std::string::npos; }
+
+// True when no cell holds a C0/C1 control, DEL, a bidi override or a line separator.
+bool terminal_safe(const ftxui::Screen& s) {
+    for (int y = 0; y < s.dimy(); ++y) {
+        for (int x = 0; x < s.dimx(); ++x) {
+            const std::string& c = s.PixelAt(x, y).character;
+            for (size_t i = 0; i < c.size(); ++i) {
+                const auto b = static_cast<unsigned char>(c[i]);
+                if (b < 0x20 || b == 0x7f) return false;
+                if (b == 0xC2 && i + 1 < c.size()) {
+                    const auto n = static_cast<unsigned char>(c[i + 1]);
+                    if (n >= 0x80 && n <= 0x9F) return false; // C1 control
+                }
+                if (b == 0xE2 && i + 2 < c.size()) {
+                    const auto n1 = static_cast<unsigned char>(c[i + 1]);
+                    const auto n2 = static_cast<unsigned char>(c[i + 2]);
+                    if (n1 == 0x80 && ((n2 >= 0xAA && n2 <= 0xAE) || n2 == 0x8E || n2 == 0x8F || n2 == 0xA8 || n2 == 0xA9)) {
+                        return false; // bidi embedding / override, LRM / RLM, line / paragraph separator
+                    }
+                    if (n1 == 0x81 && n2 >= 0xA6 && n2 <= 0xA9) return false; // bidi isolates
+                }
+            }
+        }
+    }
+    return true;
+}
+
+tui::SourceStatus status_for(const std::string& state, const std::string& session) {
+    tui::SourceStatus st;
+    st.state = state;
+    st.session = session;
+    st.producer_pid = 4242;
+    st.epoch = 0x1234abcdull;
+    st.capacity = 4096;
+    st.packets_read = 8086;
+    st.rate_hz = 1650.0;
+    st.now_ns = tt::monotonic_ns();
+    return st;
+}
+
+struct Size {
+    int w, h;
+};
+const Size kSizes[] = {{200, 60}, {160, 48}, {120, 40}, {110, 32}, {109, 31}, {80, 24},
+                       {79, 23},  {60, 16},  {59, 16},  {20, 5},   {1, 1}};
+
+const char* const kTitles[] = {"TOPOLOGY", "STREAM", "ATTENTION", "METRICS", "ANOMALIES", "FLAME"};
+
+// Renders the dashboard in every layout variant; returns the number of renders that were not
+// terminal-safe or broke a layout rule.
+int render_matrix(tt::SessionState& s, const tui::SourceStatus& st, const std::string& state_text, const char* label) {
+    int bad = 0;
+    for (const Size& z : kSizes) {
+        const tui::LayoutMode mode = tui::layout_mode(z.w, z.h);
+        for (int variant = 0; variant < 2 * tui::kPanelCount + 1; ++variant) {
+            tui::ViewState v;
+            if (variant < tui::kPanelCount) {
+                v.focus = tui::Panel(variant);
+            } else if (variant < 2 * tui::kPanelCount) {
+                v.focus = tui::Panel(variant - tui::kPanelCount);
+                v.zoom = true;
+            } else {
+                v.help = true;
+            }
+            const ftxui::Screen scr = draw(tui::render_dashboard(s, v, st, z.w, z.h), z.w, z.h);
+            const std::string txt = text_of(scr);
+            bool ok = terminal_safe(scr);
+            if (mode == tui::LayoutMode::TooSmall) {
+                if (z.w >= 18 && z.h >= 3) ok = ok && has(txt, "terminal too small");
+            } else {
+                // The status bar (last row) always names the reader state.
+                ok = ok && has(line_of(scr, z.h - 1), state_text);
+                if (!v.help) {
+                    const std::string title = kTitles[int(v.focus)];
+                    ok = ok && has(txt, title);
+                    // The key-hint line always keeps the way out.
+                    ok = ok && has(line_of(scr, z.h - 2), "? help") && has(line_of(scr, z.h - 2), "q quit");
+                    if (mode == tui::LayoutMode::Full && !v.zoom) {
+                        for (const char* t : kTitles) ok = ok && has(txt, t);
+                    }
+                    if (mode == tui::LayoutMode::Compact && !v.zoom && z.w >= 80) {
+                        ok = ok && has(line_of(scr, 0), "1 TOPOLOGY") && has(line_of(scr, 0), "6 FLAME");
+                    }
+                } else {
+                    ok = ok && has(txt, "HELP");
+                }
+            }
+            if (!ok) {
+                ++bad;
+                std::printf("    [%s] render %dx%d variant %d failed:\n%s\n", label, z.w, z.h, variant, txt.c_str());
+            }
+        }
+    }
+    return bad;
+}
+
+// ---- feeding a SessionState from a real ring ------------------------------------------------------
+struct Feed {
+    tt::ShmReader reader;
+    std::vector<tt::PacketPayload> batch;
+    std::vector<tt::PacketPayload> all; // every packet, in order (determinism test)
+
+    explicit Feed(const std::string& name) : reader(options(name)) {}
+    static tt::ReaderOptions options(const std::string& name) {
+        tt::ReaderOptions o;
+        o.name = name;
+        return o;
+    }
+    bool attach(int timeout_ms = 5000) {
+        const uint64_t deadline = tt::monotonic_ns() + uint64_t(timeout_ms) * 1'000'000ull;
+        while (reader.state() != tt::ReaderState::Attached && tt::monotonic_ns() < deadline) {
+            batch.clear();
+            reader.poll(batch, 1);
+            all.insert(all.end(), batch.begin(), batch.end());
+            if (reader.state() != tt::ReaderState::Attached) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return reader.state() == tt::ReaderState::Attached;
+    }
+    size_t drain(tt::SessionState* s) {
+        size_t total = 0;
+        for (;;) {
+            batch.clear();
+            const size_t n = reader.poll(batch, 65536);
+            for (const tt::PacketPayload& p : batch) {
+                if (s) s->ingest(p, tt::monotonic_ns());
+                all.push_back(p);
+            }
+            total += n;
+            if (n == 0) return total;
+        }
+    }
+};
+
+struct DemoResult {
+    bool ok = false;
+    std::string session;
+    tt::ReaderStats stats;
+    std::vector<tt::PacketPayload> packets;
+};
+
+// Runs the seeded simulator into a fresh ring and feeds every packet to `s` (may be null).
+DemoResult run_demo(const tt::demo::DemoOptions& o, tt::SessionState* s) {
+    DemoResult r;
+    r.session = unique_name("tuitest");
+    auto cfg = make<ttrc_session_config>();
+    cfg.capacity = 1u << 15;
+    cfg.shm_name = r.session.c_str();
+    if (ttrc_session_open(&cfg) != TTRC_OK) return r;
+    bool ok = true;
+    {
+        Feed feed(r.session);
+        ok = feed.attach();
+        tt::demo::Simulator sim(o);
+        ok = ok && sim.publish_session_meta() == TTRC_OK;
+        feed.drain(s);
+        while (ok && !sim.finished()) {
+            ok = sim.step() == TTRC_OK;
+            feed.drain(s);
+        }
+        feed.drain(s);
+        r.stats = feed.reader.stats();
+        r.packets = std::move(feed.all);
+        feed.reader.detach();
+    }
+    ok = (ttrc_session_close() == TTRC_OK) && ok;
+    shm_unlink(r.session.c_str()); // normally already unlinked by the close
+    r.ok = ok;
+    return r;
+}
+
+tt::demo::DemoOptions demo_options(uint32_t decode_tokens = 48) {
+    tt::demo::DemoOptions o;
+    o.seed = 42;
+    o.requests = 1;
+    o.decode_tokens = decode_tokens;
+    o.speed = 0.0; // no simulated sleeping: as fast as possible
+    return o;
+}
+
+// ---- tests ---------------------------------------------------------------------------------------------
+void test_layout_and_text() {
+    std::printf("\n-- layout modes and terminal-safe text --\n");
+    CHECK(tui::layout_mode(200, 60) == tui::LayoutMode::Full, "200x60 shows all six panels");
+    CHECK(tui::layout_mode(110, 32) == tui::LayoutMode::Full, "110x32 is the smallest full layout");
+    CHECK(tui::layout_mode(109, 32) == tui::LayoutMode::Compact, "109x32 falls back to one panel + tabs");
+    CHECK(tui::layout_mode(110, 31) == tui::LayoutMode::Compact, "110x31 falls back to one panel + tabs");
+    CHECK(tui::layout_mode(80, 24) == tui::LayoutMode::Compact, "80x24 is the compact layout");
+    CHECK(tui::layout_mode(60, 16) == tui::LayoutMode::Compact, "60x16 is the smallest usable size");
+    CHECK(tui::layout_mode(59, 16) == tui::LayoutMode::TooSmall, "59x16 is too small");
+    CHECK(tui::layout_mode(60, 15) == tui::LayoutMode::TooSmall, "60x15 is too small");
+    CHECK(tui::layout_mode(1, 1) == tui::LayoutMode::TooSmall, "1x1 is too small");
+    CHECK(tui::layout_mode(-5, 0) == tui::LayoutMode::TooSmall, "negative sizes are too small");
+
+    CHECK(tui::panel_title(tui::Panel::Topology) == "TOPOLOGY" && tui::panel_title(tui::Panel::Flame) == "FLAME",
+          "panel titles");
+    CHECK(tui::display_safe("model.layers.3.mlp") == "model.layers.3.mlp", "plain names are unchanged");
+    CHECK(tui::display_safe("a\x1b[2Jb") == "a?[2Jb", "ESC is neutralised");
+    CHECK(tui::display_safe(std::string("x\0y", 3)) == "x?y", "NUL is neutralised");
+    CHECK(tui::display_safe("\a\b\t\r\n\x7f") == "??????", "C0 controls and DEL are neutralised");
+    CHECK(tui::display_safe("\xC2\x9B" "31m") == "?31m", "C1 CSI (U+009B) is neutralised");
+    CHECK(tui::display_safe("\xE2\x80\xAE" "evil") == "?evil", "bidi override U+202E is neutralised");
+    CHECK(tui::display_safe("\xE2\x81\xA6x\xE2\x81\xA9") == "?x?", "bidi isolates are neutralised");
+    CHECK(tui::display_safe("\xE2\x80\xA8") == "?", "line separator U+2028 is neutralised");
+    CHECK(tui::display_safe("\xFF\xFE") == "\xEF\xBF\xBD\xEF\xBF\xBD", "invalid UTF-8 becomes U+FFFD");
+    CHECK(tui::display_safe("\xE2\x82") == "\xEF\xBF\xBD\xEF\xBF\xBD", "truncated UTF-8 becomes U+FFFD");
+    CHECK(tui::display_safe("\xC0\xAF") == "\xEF\xBF\xBD\xEF\xBF\xBD", "overlong UTF-8 becomes U+FFFD");
+    CHECK(tui::display_safe("caf\xC3\xA9 \xE5\xB1\xA4 \xF0\x9F\x94\xA5") == "caf\xC3\xA9 \xE5\xB1\xA4 \xF0\x9F\x94\xA5",
+          "valid UTF-8 (accents, CJK, emoji) is kept");
+
+    CHECK(tui::display_width("abc") == 3, "ASCII width");
+    CHECK(tui::display_width("\xE5\xB1\xA4") == 2, "CJK glyphs are two cells wide");
+    CHECK(tui::fit_width("abcdef", 4) == "abc\xE2\x80\xA6", "fit_width cuts at the end with an ellipsis");
+    CHECK(tui::fit_width("abc", 3) == "abc" && tui::fit_width("abc", 9) == "abc", "fit_width keeps text that fits");
+    CHECK(tui::fit_width("abc", 0).empty() && tui::fit_width("abc", -3).empty(), "fit_width to zero columns");
+    CHECK(tui::fit_width("abc", 1) == "\xE2\x80\xA6", "fit_width to one column");
+    const std::string tail = tui::fit_tail("model.layers.11.mlp", 10);
+    CHECK(tui::display_width(tail) == 10 && tail.rfind("\xE2\x80\xA6", 0) == 0 &&
+              tail.size() >= 7 && tail.compare(tail.size() - 7, 7, ".11.mlp") == 0,
+          "fit_tail keeps the end of long layer names: " + tail);
+    const std::string cjk = "\xE5\xB1\xA4\xE5\xB1\xA4\xE5\xB1\xA4\xE5\xB1\xA4"; // 4 wide glyphs, 8 cells
+    CHECK(tui::display_width(tui::fit_width(cjk, 5)) <= 5 && tui::display_width(tui::fit_tail(cjk, 5)) <= 5,
+          "wide glyphs are never split past the limit");
+}
+
+void test_empty_session() {
+    std::printf("\n-- empty session --\n");
+    tt::SessionState s;
+    const tui::SourceStatus st = status_for("waiting", "");
+    CHECK(render_matrix(s, st, "WAITING", "empty") == 0, "every size / focus / zoom / help renders an empty session");
+    tui::ViewState v;
+    const std::string txt = text_of(draw(tui::render_dashboard(s, v, st, 200, 60), 200, 60));
+    CHECK(has(txt, "waiting for layers"), "TOPOLOGY says it waits for layers");
+    CHECK(has(txt, "no packets yet"), "STREAM says no packets yet");
+    CHECK(has(txt, "waiting for attention tiles"), "ATTENTION says it waits for tiles");
+    CHECK(has(txt, "no layer statistics yet"), "METRICS says no statistics yet");
+    CHECK(has(txt, "no anomalies"), "ANOMALIES says no anomalies");
+    CHECK(has(txt, "no timed layers yet"), "FLAME says no timed layers yet");
+    const tui::AttnSelection a = tui::resolve_attention(s, v);
+    CHECK(a.tile == nullptr && a.layer.empty(), "no attention selection without tiles");
+    CHECK(tui::resolve_metrics_layer(s, v).empty(), "no metrics layer without packets");
+}
+
+// Index of a node in visible_nodes() by full name, or -1.
+int visible_index(tt::SessionState& s, const std::string& full) {
+    const auto& vis = s.visible_nodes();
+    for (size_t i = 0; i < vis.size(); ++i) {
+        if (s.topology()[size_t(vis[i])].full == full) return int(i);
+    }
+    return -1;
+}
+
+// Finds the first row with an upper-half-block glyph and its first column.
+bool find_glyph(const ftxui::Screen& scr, const std::string& glyph, int* x0, int* y0) {
+    for (int y = 0; y < scr.dimy(); ++y) {
+        for (int x = 0; x < scr.dimx(); ++x) {
+            if (scr.PixelAt(x, y).character == glyph) {
+                *x0 = x;
+                *y0 = y;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void test_demo_session(tt::SessionState& s, const DemoResult& r, const tt::demo::DemoOptions& o) {
+    std::printf("\n-- demo session: simulator -> ring -> ShmReader -> SessionState --\n");
+    const tt::demo::StepPackets per = tt::demo::packets_per_step(o);
+    const uint64_t steps = 1 + o.decode_tokens;
+    CHECK(r.ok, "the simulator ran one request through a real ring");
+    CHECK(per.total() == 165, "16 layers x 4 traced heads publish 165 packets per step");
+    CHECK(r.stats.dropped_packets == 0 && r.stats.corrupt_packets == 0 && r.stats.sanitized_packets == 0,
+          "no drops, corrupt or sanitized packets");
+    CHECK(s.packets_total() == 1 + steps * per.total(),
+          "every packet arrived: " + std::to_string(s.packets_total()));
+    CHECK(s.has_meta() && s.manifest().model_id == "tensortrace-demo/sim-16L" && s.manifest().dtype == "bf16",
+          "SessionMeta: model id and dtype");
+    CHECK(s.latest_token() == o.decode_tokens, "the newest token is the last decode step");
+    CHECK(s.packets_of_type(TTRC_PKT_ATTN_HEAD) == steps * o.heads * o.layers, "AttnHead packets for every head");
+    CHECK(s.packets_of_type(TTRC_PKT_ACTIVATION_SKETCH) == steps * (o.layers + 1), "ActivationSketch packets");
+
+    // The scripted anomalies, and nothing else.
+    const auto events = tt::demo::scripted_events(o);
+    CHECK(events.size() == 5, "five scripted anomaly kinds");
+    bool all_found = true;
+    for (const auto& ev : events) {
+        bool found = false;
+        for (const auto& a : s.anomalies()) {
+            if ((a.mask & ev.anomaly_bit) != 0 && a.layer == ev.layer && a.token_index == ev.decode_step) found = true;
+        }
+        if (!found) std::printf("    missing scripted event: %s at decode step %u\n", ev.layer.c_str(), ev.decode_step);
+        all_found = all_found && found;
+    }
+    CHECK(all_found, "NaN, outlier, sink, latency and Inf events arrive at their scripted tokens and layers");
+    // NaN 1, outlier 1, sink 2 (AttnHead + LayerStats), latency 1, Inf 2 (lm_head LayerStats and
+    // its ActivationSketch, whose values carry the same +Inf logits).
+    const bool seven = s.anomaly_total() == 7;
+    CHECK(seven, "exactly seven anomalous packets for one request: " + std::to_string(s.anomaly_total()));
+    if (!seven) {
+        for (const auto& a : s.anomalies()) {
+            std::printf("    anomaly: %s token %llu type %u mask 0x%x\n", a.layer.c_str(), (unsigned long long)a.token_index,
+                        unsigned(a.packet_type), a.mask);
+        }
+    }
+
+    const tui::SourceStatus st = status_for("attached", r.session);
+    CHECK(render_matrix(s, st, "ATTACHED", "demo") == 0, "every size / focus / zoom / help renders the demo session");
+
+    tui::ViewState v;
+    const ftxui::Screen full = draw(tui::render_dashboard(s, v, st, 200, 60), 200, 60);
+    const std::string txt = text_of(full);
+    // TT_TUI_DUMP=<dir>: write plain-text renders for manual inspection (not a test input).
+    if (const char* dir = std::getenv("TT_TUI_DUMP"); dir != nullptr && *dir != '\0') {
+        for (const Size& z : {Size{200, 60}, Size{160, 48}, Size{120, 40}, Size{80, 24}}) {
+            tui::ViewState dv;
+            const std::string path = std::string(dir) + "/demo_" + std::to_string(z.w) + "x" + std::to_string(z.h) + ".txt";
+            if (std::FILE* f = std::fopen(path.c_str(), "w")) {
+                const std::string out = text_of(draw(tui::render_dashboard(s, dv, st, z.w, z.h), z.w, z.h));
+                std::fwrite(out.data(), 1, out.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
+    CHECK(has(txt, "model") && has(txt, "layers") && has(txt, "embed_tokens"), "TOPOLOGY lists the module tree");
+    CHECK(has(txt, "STAT") && has(txt, "TOKN") && has(txt, "ATTN"), "STREAM shows LayerStats, AttnHead and TokenBoundary rows");
+    CHECK(has(txt, "prefill t0") && has(txt, "decode t48") && has(txt, "q1\xC3\x97k76"),
+          "ATTENTION shows the prefill heatmap beside the newest 1xK decode tile");
+    CHECK(has(txt, "drift W=16"), "METRICS shows the rolling drift window");
+    CHECK(has(txt, "NAN") && has(txt, "OUTLIER") && has(txt, "SINK") && has(txt, "LATENCY") && has(txt, "INF"),
+          "ANOMALIES lists every scripted anomaly");
+    CHECK(has(txt, "exclusive time") && has(txt, "%"), "FLAME shows exclusive-time shares");
+    const std::string status = line_of(full, 59);
+    CHECK(has(status, "ATTACHED") && has(status, "tok 48") && has(status, "drop 0") && has(status, "corrupt 0") &&
+              has(status, "tensortrace-demo/sim-16L") && has(status, "pkt/s"),
+          "status bar: state, token, drops, corrupt, model, rate");
+    CHECK(has(line_of(full, 58), "n/p head"), "the head-switch hint is shown when several heads are traced (L2)");
+
+    // Prefill heatmap: pinned to token 0, the causal upper triangle must be empty.
+    {
+        tui::ViewState pv;
+        pv.attn_layer = "model.layers.0.self_attn";
+        pv.attn_token = 0;
+        const tt::AttnTile* tile = s.attention("model.layers.0.self_attn", 0, 0);
+        CHECK(tile != nullptr && tile->rows == 28 && tile->cols == 28 && tile->q_len == 28 && tile->k_len == 28,
+              "prefill tile 28x28 cached for head 0");
+        const ftxui::Screen scr = draw(tui::render_panel(tui::Panel::Attention, s, pv, st, 100, 40, true), 100, 40);
+        const std::string ptxt = text_of(scr);
+        CHECK(has(ptxt, "prefill t0") && has(ptxt, "q28\xC3\x97k28") && has(ptxt, "pinned"), "pinned prefill caption");
+        int x0 = -1, y0 = -1;
+        const bool found = find_glyph(scr, "\xE2\x96\x80", &x0, &y0);
+        CHECK(found, "heatmap drawn with upper-half blocks");
+        const Color zero = Color::RGB(14, 16, 30);
+        bool causal = found;
+        int diag_lit = 0; // head 0 of layer 0 is a recency head: the diagonal is each row's maximum
+        if (found) {
+            for (int line = 0; line < 14; ++line) {
+                for (int c = 0; c < 28; ++c) {
+                    const ftxui::Pixel& px = scr.PixelAt(x0 + 2 * c, y0 + line);
+                    const int r_top = 2 * line, r_bot = 2 * line + 1;
+                    if (px.character != "\xE2\x96\x80") causal = false;
+                    if (c > r_top && !(px.foreground_color == zero)) causal = false;
+                    if (c > r_bot && !(px.background_color == zero)) causal = false;
+                    if (c == r_top && !(px.foreground_color == zero)) ++diag_lit;
+                    if (c == r_bot && !(px.background_color == zero)) ++diag_lit;
+                }
+            }
+            const ftxui::Pixel& first = scr.PixelAt(x0, y0);
+            CHECK(first.foreground_color == Color::RGB(255, 238, 140),
+                  "query 0 puts all of its attention on key 0 (hottest colour)");
+        }
+        CHECK(causal, "causal mask: keys after the query are empty in every row");
+        CHECK(diag_lit == 28, "every query attends to itself on the diagonal (" + std::to_string(diag_lit) + " of 28)");
+        if (!causal) std::printf("%s\n", ptxt.c_str());
+    }
+    // Decode: 1xK bars with the sink column 0 in amber, live view of the newest token. Head 2 of
+    // layer 3 follows the "sink + local" pattern, so key 0 carries visible mass.
+    {
+        tui::ViewState dv;
+        dv.attn_layer = "model.layers.3.self_attn";
+        dv.attn_head = 2;
+        const ftxui::Screen scr = draw(tui::render_panel(tui::Panel::Attention, s, dv, st, 46, 24, true), 46, 24);
+        const std::string dtxt = text_of(scr);
+        CHECK(has(dtxt, "decode t48") && has(dtxt, "\xE2\x86\x93" "1\xC3\x97" "32") && has(dtxt, "live"),
+              "decode tile caption: 1xK downsampled to 32 columns");
+        const Color amber = Color::RGB(255, 178, 0);
+        const std::set<std::string> blocks = {"\xE2\x96\x81", "\xE2\x96\x82", "\xE2\x96\x83", "\xE2\x96\x84",
+                                              "\xE2\x96\x85", "\xE2\x96\x86", "\xE2\x96\x87", "\xE2\x96\x88"};
+        int amber_cells = 0, bar_cells = 0;
+        for (int y = 0; y < scr.dimy(); ++y) {
+            for (int x = 0; x < scr.dimx(); ++x) {
+                const ftxui::Pixel& px = scr.PixelAt(x, y);
+                if (blocks.count(px.character) == 0) continue;
+                ++bar_cells;
+                if (px.foreground_color == amber) ++amber_cells;
+            }
+        }
+        const bool bars = bar_cells > 0 && amber_cells > 0 && amber_cells < bar_cells;
+        CHECK(bars, "bars drawn, sink column 0 highlighted (" + std::to_string(amber_cells) + " of " +
+                        std::to_string(bar_cells) + " bar cells amber)");
+        const bool metrics = has(dtxt, "sink col 0") && has(dtxt, "H ") && has(dtxt, "max ") && has(dtxt, "sink ");
+        CHECK(metrics, "exact entropy / max / sink metrics shown");
+        if (!bars || !metrics) std::printf("%s\n", dtxt.c_str());
+    }
+    // Scripted sink at decode step 22 on layer 3, head 2.
+    {
+        tui::ViewState sv;
+        sv.attn_layer = "model.layers.3.self_attn";
+        sv.attn_token = 22;
+        sv.attn_head = 2;
+        const tui::AttnSelection a = tui::resolve_attention(s, sv);
+        CHECK(a.tile != nullptr && a.head == 2 && a.heads.size() == 4 && a.tile->heads == 16,
+              "head 2 of 16 selected among 4 traced heads");
+        CHECK(a.tile != nullptr && a.tile->sink_mass > 0.9f && (a.tile->anomaly_mask & TTRC_ANOM_ATTN_SINK) != 0,
+              "the scripted sink tile carries its mass and flag");
+        const std::string atxt = text_of(draw(tui::render_panel(tui::Panel::Attention, s, sv, st, 90, 30, true), 90, 30));
+        CHECK(has(atxt, "head 2/16") && has(atxt, "SINK"), "sink head rendered with its anomaly");
+    }
+    // Metrics for a chosen layer, with drift.
+    {
+        tui::ViewState mv;
+        mv.selected_layer = "model.layers.7.mlp";
+        const std::string mtxt = text_of(draw(tui::render_panel(tui::Panel::Metrics, s, mv, st, 90, 24, true), 90, 24));
+        CHECK(has(mtxt, "model.layers.7.mlp") && has(mtxt, "mlp") && has(mtxt, "bf16") && has(mtxt, "drift W=16") &&
+                  has(mtxt, "NAN"),
+              "METRICS: identity, dtype, drift and the layer's NaN history");
+    }
+    // Zoom shows one panel only; help shows the key table.
+    {
+        tui::ViewState zv;
+        zv.focus = tui::Panel::Flame;
+        zv.zoom = true;
+        const std::string ztxt = text_of(draw(tui::render_dashboard(s, zv, st, 200, 60), 200, 60));
+        CHECK(has(ztxt, "FLAME") && !has(ztxt, "TOPOLOGY") && !has(ztxt, "ANOMALIES"), "zoom shows only the focused panel");
+        tui::ViewState hv;
+        hv.help = true;
+        const std::string htxt = text_of(draw(tui::render_dashboard(s, hv, st, 200, 60), 200, 60));
+        bool all_keys = true;
+        for (const auto& k : tui::key_bindings()) all_keys = all_keys && has(htxt, std::string(k.keys));
+        CHECK(has(htxt, "HELP") && all_keys, "the help overlay lists every key binding");
+    }
+    // Cursor clamping and stream eviction.
+    {
+        tui::ViewState cv;
+        cv.topo_cursor = 1'000'000;
+        cv.anomaly_cursor = 1'000'000;
+        cv.flame_cursor = -7;
+        cv.stream_anchor = 1; // the SessionMeta packet, long evicted from the 2048-packet window
+        cv.stream_cursor = 5000;
+        (void)draw(tui::render_dashboard(s, cv, st, 200, 60), 200, 60);
+        CHECK(cv.topo_cursor == int(s.visible_nodes().size()) - 1, "topology cursor clamped to the last node");
+        CHECK(cv.anomaly_cursor == int(s.anomalies().size()) - 1, "anomaly cursor clamped");
+        CHECK(cv.flame_cursor == 0, "negative flame cursor clamped to 0");
+        CHECK(!cv.stream_anchor.has_value(), "an evicted stream anchor falls back to live");
+    }
+}
+
+// ---- key handling ----------------------------------------------------------------------------------
+std::string snapshot(tt::SessionState& s, const tui::ViewState& v, tui::Action a) {
+    std::string o;
+    auto add = [&o](const std::string& k, const std::string& val) { o += k + "=" + val + ";"; };
+    add("focus", std::to_string(int(v.focus)));
+    add("zoom", std::to_string(v.zoom));
+    add("help", std::to_string(v.help));
+    add("topo", std::to_string(v.topo_cursor) + "/" + std::to_string(v.topo_scroll));
+    add("anchor", v.stream_anchor ? std::to_string(*v.stream_anchor) : "live");
+    add("scur", std::to_string(v.stream_cursor));
+    add("sel", v.selected_layer);
+    add("selp", v.selected_packet ? std::to_string(*v.selected_packet) : "-");
+    add("alayer", v.attn_layer);
+    add("atok", v.attn_token ? std::to_string(*v.attn_token) : "live");
+    add("ahead", std::to_string(v.attn_head));
+    add("anom", std::to_string(v.anomaly_cursor));
+    add("scope", std::to_string(int(v.flame_scope)));
+    add("fcur", std::to_string(v.flame_cursor));
+    add("cmp", std::to_string(s.compare().picking()) + std::to_string(s.compare().active()) +
+                   (s.compare().a() ? std::to_string(*s.compare().a()) : "-") +
+                   (s.compare().b() ? std::to_string(*s.compare().b()) : "-"));
+    add("visible", std::to_string(s.visible_nodes().size()));
+    add("action", std::to_string(int(a)));
+    return o;
+}
+
+struct KeyCase {
+    std::string_view keys; // a KeyBinding::keys of key_bindings()
+    tui::Panel focus;
+    std::function<void(tt::SessionState&, tui::ViewState&)> setup;
+    std::vector<Event> events; // applied in order after setup; each must change the snapshot
+};
+
+void test_keys(tt::SessionState& s) {
+    std::printf("\n-- every key binding has an effect --\n");
+    auto none = [](tt::SessionState&, tui::ViewState&) {};
+    const int embed = visible_index(s, "model.embed_tokens");
+    CHECK(embed >= 0, "model.embed_tokens is visible in the topology");
+    const std::vector<KeyCase> cases = {
+        {"q", tui::Panel::Topology, none, {Event::Character('q')}},
+        {"?", tui::Panel::Topology, none, {Event::Character('?'), Event::Character('?')}},
+        {"Tab / Shift+Tab", tui::Panel::Topology, none, {Event::Tab, Event::TabReverse}},
+        {"1 .. 6",
+         tui::Panel::Topology,
+         none,
+         {Event::Character('6'), Event::Character('5'), Event::Character('4'), Event::Character('3'),
+          Event::Character('2'), Event::Character('1')}},
+        {"f", tui::Panel::Stream, none, {Event::Character('f'), Event::Character('f')}},
+        {"Esc",
+         tui::Panel::Topology,
+         [](tt::SessionState&, tui::ViewState& v) {
+             v.help = true;
+             v.zoom = true;
+             v.selected_layer = "model.layers.0.mlp";
+         },
+         {Event::Escape, Event::Escape, Event::Escape}},
+        {"c", tui::Panel::Topology, none, {Event::Character('c'), Event::Character('c')}},
+        {"e", tui::Panel::Topology, none, {Event::Character('e')}},
+        {"v", tui::Panel::Topology, none, {Event::Character('v')}},
+        {"n / p", tui::Panel::Attention, none, {Event::Character('n'), Event::Character('p')}},
+        {"[ / ]", tui::Panel::Attention, none, {Event::Character('['), Event::Character(']')}},
+        {"s", tui::Panel::Flame, none, {Event::Character('s'), Event::Character('s'), Event::Character('s')}},
+        {"j / k  Down / Up",
+         tui::Panel::Topology,
+         none,
+         {Event::Character('j'), Event::Character('k'), Event::ArrowDown, Event::ArrowUp}},
+        {"PgDn / PgUp",
+         tui::Panel::Topology,
+         [](tt::SessionState&, tui::ViewState& v) { v.page_rows = 5; },
+         {Event::PageDown, Event::PageUp}},
+        {"Home / End", tui::Panel::Topology, none, {Event::End, Event::Home}},
+        {"Enter",
+         tui::Panel::Topology,
+         [embed](tt::SessionState&, tui::ViewState& v) { v.topo_cursor = embed; },
+         {Event::Return}},
+        {"Space", tui::Panel::Topology, none, {Event::Character(' '), Event::Character(' ')}},
+        {"+ / -", tui::Panel::Topology, none, {Event::Character('-'), Event::Character('+')}},
+    };
+    // Every documented binding has a case, and every case documents a binding.
+    bool covered = true;
+    for (const auto& b : tui::key_bindings()) {
+        const bool found = std::any_of(cases.begin(), cases.end(), [&](const KeyCase& c) { return c.keys == b.keys; });
+        if (!found) std::printf("    binding without a test: %.*s\n", int(b.keys.size()), b.keys.data());
+        covered = covered && found;
+    }
+    for (const auto& c : cases) {
+        const bool found = std::any_of(tui::key_bindings().begin(), tui::key_bindings().end(),
+                                       [&](const tui::KeyBinding& b) { return b.keys == c.keys; });
+        if (!found) std::printf("    test for an undocumented binding: %.*s\n", int(c.keys.size()), c.keys.data());
+        covered = covered && found;
+    }
+    CHECK(covered && cases.size() == tui::key_bindings().size(), "key table and tests match one to one");
+
+    for (const auto& c : cases) {
+        s.compare().exit();
+        s.set_all_expanded(true);
+        tui::ViewState v;
+        v.focus = c.focus;
+        c.setup(s, v);
+        bool ok = true;
+        std::string before = snapshot(s, v, tui::Action::None);
+        for (size_t i = 0; i < c.events.size(); ++i) {
+            tui::Action a = tui::Action::None;
+            const bool consumed = tui::handle_event(c.events[i], s, v, &a);
+            const std::string after = snapshot(s, v, a);
+            if (!consumed || after == before) {
+                std::printf("    key '%.*s' event %zu: consumed=%d changed=%d\n", int(c.keys.size()), c.keys.data(), i,
+                            int(consumed), int(after != before));
+                ok = false;
+            }
+            before = after;
+        }
+        CHECK(ok, "key '" + std::string(c.keys) + "' has an effect");
+    }
+    s.compare().exit();
+    s.set_all_expanded(true);
+
+    // Specific effects.
+    {
+        tui::ViewState v;
+        tui::Action a = tui::Action::None;
+        CHECK(tui::handle_event(Event::Character('q'), s, v, &a) && a == tui::Action::Quit, "q quits");
+        tui::handle_event(Event::Character('e'), s, v, &a);
+        CHECK(a == tui::Action::ToggleJsonl, "e toggles the JSONL export");
+        tui::handle_event(Event::Character('v'), s, v, &a);
+        CHECK(a == tui::Action::ToggleCsv, "v toggles the CSV export");
+        CHECK(!tui::handle_event(Event::Character('z'), s, v, &a) && a == tui::Action::None, "unbound keys are not consumed");
+        CHECK(!tui::handle_event(Event::Custom, s, v, &a), "the wake-up event is not a key");
+        v.help = true;
+        CHECK(tui::handle_event(Event::Tab, s, v, &a) && v.focus == tui::Panel::Topology && v.help,
+              "the help overlay keeps the keyboard");
+        CHECK(tui::handle_event(Event::Character('q'), s, v, &a) && a == tui::Action::Quit, "q still quits from help");
+    }
+    {
+        tui::ViewState v;
+        v.focus = tui::Panel::Attention;
+        tui::handle_event(Event::Character('n'), s, v, nullptr);
+        CHECK(v.attn_head == 1, "n selects the next traced head");
+        tui::handle_event(Event::Character('p'), s, v, nullptr);
+        tui::handle_event(Event::Character('p'), s, v, nullptr);
+        CHECK(v.attn_head == 3, "p wraps around to the last traced head");
+        tui::handle_event(Event::Character('['), s, v, nullptr);
+        const tui::AttnSelection a = tui::resolve_attention(s, v);
+        CHECK(v.attn_token.has_value() && a.token == 47, "[ pins the previous token");
+        tui::handle_event(Event::Character(']'), s, v, nullptr);
+        CHECK(!v.attn_token.has_value(), "] at the newest token follows live again");
+    }
+    {
+        tui::ViewState v;
+        v.focus = tui::Panel::Flame;
+        CHECK(v.flame_scope == tt::FlameScope::Window, "the flame starts on the rolling window");
+        tui::handle_event(Event::Character('s'), s, v, nullptr);
+        CHECK(v.flame_scope == tt::FlameScope::LastToken, "s: last token");
+        tui::handle_event(Event::Character('s'), s, v, nullptr);
+        CHECK(v.flame_scope == tt::FlameScope::Session, "s: session");
+        tui::handle_event(Event::Character('j'), s, v, nullptr);
+        tui::handle_event(Event::Return, s, v, nullptr);
+        const auto fl = s.flame(tt::FlameScope::Session);
+        CHECK(fl.size() > 1 && v.selected_layer == s.layers()[size_t(fl[1].layer)].name,
+              "Enter in FLAME selects the layer under the cursor");
+    }
+    {
+        tui::ViewState v;
+        v.focus = tui::Panel::Anomalies;
+        tui::handle_event(Event::Return, s, v, nullptr);
+        CHECK(v.selected_layer == "lm_head" && v.selected_packet.has_value(), "Enter in ANOMALIES jumps to the newest event");
+        tui::handle_event(Event::End, s, v, nullptr);
+        tui::handle_event(Event::Return, s, v, nullptr);
+        CHECK(v.selected_layer == "model.layers.7.mlp", "End + Enter jumps to the oldest event (the NaN)");
+    }
+    {
+        tui::ViewState v;
+        v.focus = tui::Panel::Stream;
+        v.page_rows = 10;
+        tui::handle_event(Event::Character('j'), s, v, nullptr);
+        CHECK(v.stream_cursor == 1 && !v.stream_anchor, "j moves down while following live");
+        tui::handle_event(Event::PageDown, s, v, nullptr);
+        CHECK(v.stream_anchor.has_value(), "paging into older packets pauses the stream");
+        tui::handle_event(Event::Home, s, v, nullptr);
+        CHECK(!v.stream_anchor && v.stream_cursor == 0, "Home follows live again");
+        // Select the newest LayerStats row.
+        int row = 0;
+        for (auto it = s.stream().rbegin(); it != s.stream().rend(); ++it, ++row) {
+            if (it->packet_type == TTRC_PKT_LAYER_STATS) break;
+        }
+        v.stream_cursor = row;
+        tui::handle_event(Event::Return, s, v, nullptr);
+        CHECK(v.selected_layer == "lm_head" && v.selected_packet.has_value(), "Enter in STREAM selects the packet's layer");
+    }
+    {
+        // Compare: c, pick A and B with Enter, then leave.
+        tui::ViewState v;
+        tui::handle_event(Event::Character('c'), s, v, nullptr);
+        CHECK(s.compare().picking(), "c starts picking");
+        v.topo_cursor = visible_index(s, "model.layers.7.mlp");
+        tui::handle_event(Event::Return, s, v, nullptr);
+        CHECK(s.compare().a().has_value() && s.compare().picking(), "Enter picks A");
+        v.topo_cursor = visible_index(s, "model.layers.8.mlp");
+        tui::handle_event(Event::Return, s, v, nullptr);
+        CHECK(s.compare().active() && s.compare().b().has_value() && v.focus == tui::Panel::Metrics,
+              "Enter picks B and shows the comparison");
+        const tui::SourceStatus st = status_for("attached", "/x");
+        const std::string txt = text_of(draw(tui::render_panel(tui::Panel::Metrics, s, v, st, 100, 24, true), 100, 24));
+        CHECK(has(txt, "COMPARE A") && has(txt, "layers.7.mlp") && has(txt, "layers.8.mlp") && has(txt, "rms"),
+              "the comparison lists both layers' statistics");
+        tui::handle_event(Event::Character('c'), s, v, nullptr);
+        CHECK(!s.compare().active() && !s.compare().picking() && !s.compare().a(), "c leaves compare mode");
+        tui::handle_event(Event::Character('c'), s, v, nullptr);
+        tui::handle_event(Event::Escape, s, v, nullptr);
+        CHECK(!s.compare().picking(), "Esc cancels picking");
+    }
+    {
+        // Folding.
+        tui::ViewState v;
+        s.set_all_expanded(true);
+        const size_t all = s.visible_nodes().size();
+        tui::handle_event(Event::Character('-'), s, v, nullptr);
+        CHECK(s.visible_nodes().size() == s.topology_roots().size(), "- folds everything to the roots");
+        tui::handle_event(Event::Character('+'), s, v, nullptr);
+        CHECK(s.visible_nodes().size() == all, "+ unfolds everything");
+        v.topo_cursor = visible_index(s, "model");
+        tui::handle_event(Event::Character(' '), s, v, nullptr);
+        CHECK(s.visible_nodes().size() < all, "Space folds the node under the cursor");
+        tui::handle_event(Event::Character(' '), s, v, nullptr);
+        CHECK(s.visible_nodes().size() == all, "Space unfolds it again");
+    }
+}
+
+// ---- hostile / edge packets ------------------------------------------------------------------------
+tt::PacketPayload packet(uint8_t type, uint64_t id, std::string_view name) {
+    tt::PacketPayload p{};
+    p.packet_type = type;
+    p.packet_id = id;
+    p.producer_epoch = 0xBADC0FFEEull;
+    p.t_mono_ns = 1'000'000ull * id;
+    p.t_real_ns = 1'700'000'000'000'000'000ull + 1'000'000ull * id;
+    p.layer_index = -1;
+    p.phase = TTRC_PHASE_DECODE;
+    std::memcpy(p.layer_name, name.data(), std::min(name.size(), sizeof p.layer_name));
+    return p;
+}
+
+void feed(tt::SessionState& s, tt::PacketPayload p) {
+    if (tt::sanitize_packet(p).usable) s.ingest(p, tt::monotonic_ns());
+}
+
+void build_hostile(tt::SessionState& s) {
+    uint64_t id = 1;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    {
+        tt::PacketPayload m = packet(TTRC_PKT_SESSION_META, id++, "evil\x1b]0;pwned\x07model\xE2\x80\xAE");
+        std::memcpy(m.extra_tag, "\x1b[31mbf16\x9b", 11);
+        const char junk[] = "{\"notes\":\"\x1b[2J\",\"backend\":";
+        std::memcpy(m.data, junk, sizeof junk - 1);
+        m.data_count = uint16_t(sizeof junk - 1);
+        feed(s, m);
+    }
+    // Control characters, bidi overrides, C1 and invalid UTF-8 in a layer name; non-finite stats.
+    const std::string evil = "model.layers.\x1b[2J\r\n\xE2\x80\xAE\xC2\x9B" "31m\xFF\xFE.mlp";
+    for (int t = 0; t < 40; ++t) {
+        tt::PacketPayload p = packet(TTRC_PKT_LAYER_STATS, id++, evil);
+        p.layer_kind = TTRC_KIND_MLP;
+        p.token_index = std::numeric_limits<uint64_t>::max() - 40 + uint64_t(t);
+        p.stats_valid = TTRC_STATS_BASIC | TTRC_STATS_EXTRAS | TTRC_STATS_ATTN_METRICS | TTRC_STATS_EXCLUSIVE_VALID;
+        p.mean = nan;
+        p.rms = inf;
+        p.stddev = -inf;
+        p.min_val = -inf;
+        p.max_val = nan;
+        p.abs_max = inf;
+        p.sparsity = nan;
+        p.kurtosis = inf;
+        p.attn_entropy = nan;
+        p.attn_sink_mass = inf;
+        p.nan_count = std::numeric_limits<uint32_t>::max();
+        p.inf_count = std::numeric_limits<uint32_t>::max();
+        p.anomaly_mask = TTRC_ANOM_ALL_MASK;
+        p.inclusive_ns = std::numeric_limits<uint64_t>::max();
+        p.exclusive_ns = std::numeric_limits<uint64_t>::max() / 2;
+        p.numel = std::numeric_limits<uint64_t>::max();
+        p.shape_ndim = 8;
+        for (int d = 0; d < 8; ++d) p.shape[d] = d % 2 ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min();
+        p.depth = 1'000'000;
+        std::memcpy(p.extra_tag, "\x1b[5m", 4);
+        feed(s, p);
+    }
+    // A 32x32 tile of NaN, a 1x1 tile, a tile of Inf / negative values, and unknown enums.
+    {
+        tt::PacketPayload p = packet(TTRC_PKT_LAYER_STATS, id++, "nan.attn");
+        p.layer_kind = TTRC_KIND_ATTENTION;
+        p.token_index = 5;
+        p.stats_valid = TTRC_STATS_BASIC | TTRC_STATS_ATTN_TILE | TTRC_STATS_ATTN_METRICS;
+        p.attn_rows = 32;
+        p.attn_cols = 32;
+        for (float& f : p.data) f = nan;
+        p.aux_u64 = (uint64_t(4096) << 32) | 4096u;
+        p.attn_total_heads = 65535;
+        p.flags = TTRC_FLAG_ATTN_DOWNSAMPLED;
+        feed(s, p);
+    }
+    {
+        tt::PacketPayload p = packet(TTRC_PKT_ATTN_HEAD, id++, "tiny.attn");
+        p.token_index = 6;
+        p.attn_rows = 1;
+        p.attn_cols = 1;
+        p.data[0] = 1.0f;
+        p.attn_total_heads = 1;
+        p.aux_u64 = (uint64_t(1) << 32) | 1u;
+        p.stats_valid = TTRC_STATS_ATTN_TILE;
+        feed(s, p);
+    }
+    {
+        tt::PacketPayload p = packet(TTRC_PKT_ATTN_HEAD, id++, "inf.attn");
+        p.token_index = 7;
+        p.attn_rows = 3;
+        p.attn_cols = 32;
+        for (uint32_t r = 0; r < 3; ++r) {
+            for (uint32_t c = 0; c < 32; ++c) p.data[tt::ttrc_attn_index(r, c)] = (c % 3 == 0) ? inf : -float(c);
+        }
+        p.attn_head_idx = 3;
+        p.attn_total_heads = 4;
+        p.stats_valid = TTRC_STATS_ATTN_TILE | TTRC_STATS_ATTN_METRICS;
+        p.attn_entropy = -inf;
+        p.anomaly_mask = 0xFFFFFFFFu; // unknown bits are cleared by the sanitizer
+        feed(s, p);
+    }
+    {
+        tt::PacketPayload p = packet(TTRC_PKT_LAYER_STATS, id++, "weird.enums");
+        p.layer_kind = 250;
+        p.device_kind = 200;
+        p.device_index = 255;
+        p.dtype = 199;
+        p.phase = 77;
+        p.stats_valid = 0xFFFFFFFFu;
+        p.shape_ndim = 200;
+        p.attn_rows = 99;
+        p.attn_cols = 0;
+        feed(s, p);
+    }
+    // Wide and multi-byte names, a name filling all 95 bytes, deep and wide topologies.
+    feed(s, packet(TTRC_PKT_LAYER_STATS, id++, "\xE5\xB1\xA4.\xE5\xB1\xA4\xE5\xB1\xA4.\xF0\x9F\x94\xA5mlp"));
+    feed(s, packet(TTRC_PKT_LAYER_STATS, id++, std::string(95, 'x')));
+    {
+        std::string deep;
+        for (int d = 0; deep.size() + 3 < 95; ++d) deep += (d ? "." : "") + std::string(1, char('a' + d % 26));
+        feed(s, packet(TTRC_PKT_LAYER_STATS, id++, deep));
+    }
+    for (int i = 0; i < 3000; ++i) {
+        const std::string name = "wide.g" + std::to_string(i % 10) + ".h" + std::to_string(i % 7) + ".leaf" + std::to_string(i);
+        tt::PacketPayload p = packet(TTRC_PKT_LAYER_STATS, id++, name);
+        p.inclusive_ns = uint64_t(i) * 1000u;
+        p.exclusive_ns = uint64_t(i) * 500u;
+        p.stats_valid = TTRC_STATS_BASIC | TTRC_STATS_EXCLUSIVE_VALID;
+        p.token_index = uint64_t(i % 50);
+        feed(s, p);
+    }
+    // Token boundaries at the extremes, sketches, out-of-order ids.
+    {
+        tt::PacketPayload p = packet(TTRC_PKT_TOKEN_BOUNDARY, id++, "");
+        p.token_index = std::numeric_limits<uint64_t>::max();
+        feed(s, p);
+        tt::PacketPayload k = packet(TTRC_PKT_ACTIVATION_SKETCH, id++, "sketch\x1b");
+        k.data_count = 1024;
+        for (float& f : k.data) f = inf;
+        feed(s, k);
+        feed(s, packet(TTRC_PKT_LAYER_STATS, 3, "replayed.old.id"));
+        feed(s, packet(TTRC_PKT_LAYER_STATS, std::numeric_limits<uint64_t>::max(), "max.id"));
+    }
+}
+
+void test_hostile() {
+    std::printf("\n-- hostile and edge-case packets --\n");
+    tt::SessionState s(tui::view_limits());
+    build_hostile(s);
+    CHECK(s.layers().size() > 3000, "thousands of layers ingested");
+    const tui::SourceStatus st = status_for("stale", "/tt_\x1b[2Jhostile");
+    CHECK(render_matrix(s, st, "STALE", "hostile") == 0,
+          "every size / focus / zoom / help renders hostile packets without control characters");
+    // Panels alone, at awkward sizes.
+    bool ok = true;
+    for (int p = 0; p < tui::kPanelCount; ++p) {
+        for (const Size& z : {Size{2, 2}, Size{3, 3}, Size{7, 4}, Size{30, 6}, Size{64, 20}, Size{250, 70}}) {
+            tui::ViewState v;
+            v.attn_layer = "nan.attn";
+            const ftxui::Screen scr = draw(tui::render_panel(tui::Panel(p), s, v, st, z.w, z.h, true), z.w, z.h);
+            ok = ok && terminal_safe(scr);
+        }
+    }
+    CHECK(ok, "each panel alone renders at sizes from 2x2 to 250x70");
+    // A NaN tile is drawn in the alarm colour.
+    {
+        tui::ViewState v;
+        v.attn_layer = "nan.attn";
+        const ftxui::Screen scr = draw(tui::render_panel(tui::Panel::Attention, s, v, st, 90, 40, true), 90, 40);
+        int red = 0;
+        for (int y = 0; y < scr.dimy(); ++y) {
+            for (int x = 0; x < scr.dimx(); ++x) {
+                const ftxui::Pixel& px = scr.PixelAt(x, y);
+                if (px.character == "\xE2\x96\x80" && px.foreground_color == Color::RGB(255, 60, 90)) ++red;
+            }
+        }
+        CHECK(red >= 32 * 16, "every NaN cell of the 32x32 tile is drawn red");
+    }
+    // One traced head: n / p give feedback instead of silently doing nothing, and no hint.
+    {
+        tui::ViewState v;
+        v.attn_layer = "tiny.attn";
+        v.focus = tui::Panel::Attention;
+        tui::handle_event(Event::Character('n'), s, v, nullptr);
+        CHECK(v.attn_head == 0 && has(v.flash, "only one attention head"), "n with one head explains why nothing changed");
+        v.flash.clear();
+        const std::string txt = text_of(draw(tui::render_dashboard(s, v, st, 200, 60), 200, 60));
+        CHECK(!has(txt, "n/p head"), "no head-switch hint when only one head is traced (L2)");
+        const std::string one = text_of(draw(tui::render_panel(tui::Panel::Attention, s, v, st, 40, 12, true), 40, 12));
+        CHECK(has(one, "q1\xC3\x97k1"), "a 1x1 tile renders");
+        if (!has(one, "q1\xC3\x97k1")) std::printf("%s\n", one.c_str());
+    }
+    // Every key on the hostile state, in every panel: nothing crashes.
+    {
+        const std::vector<Event> keys = {Event::Character('j'), Event::Character('k'), Event::PageDown, Event::PageUp,
+                                         Event::Home,           Event::End,           Event::Return,   Event::Character(' '),
+                                         Event::Character('n'), Event::Character('p'), Event::Character('['),
+                                         Event::Character(']'), Event::Character('s'), Event::Character('c'),
+                                         Event::Return,         Event::Character('j'), Event::Return,  Event::Escape,
+                                         Event::Character('-'), Event::Character('+'), Event::Character('f')};
+        for (int p = 0; p < tui::kPanelCount; ++p) {
+            tui::ViewState v;
+            v.focus = tui::Panel(p);
+            for (const Event& e : keys) {
+                tui::handle_event(e, s, v, nullptr);
+                (void)draw(tui::render_dashboard(s, v, st, 120, 40), 120, 40);
+            }
+        }
+        CHECK(true, "every key in every panel on hostile data");
+    }
+}
+
+// ---- determinism of the seeded simulator ------------------------------------------------------------
+bool same_values(const tt::PacketPayload& a, const tt::PacketPayload& b) {
+    auto fbits = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return u;
+    };
+    if (a.packet_type != b.packet_type || tt::layer_name_of(a) != tt::layer_name_of(b) || a.token_index != b.token_index ||
+        a.phase != b.phase || a.layer_index != b.layer_index || a.numel != b.numel || a.shape_ndim != b.shape_ndim) {
+        return false;
+    }
+    if (a.packet_type == TTRC_PKT_TOKEN_BOUNDARY) return a.sample_count == b.sample_count;
+    const float fa[] = {a.mean, a.stddev, a.rms, a.min_val, a.max_val, a.abs_max, a.sparsity, a.kurtosis,
+                        a.attn_entropy, a.attn_max, a.attn_sink_mass};
+    const float fb[] = {b.mean, b.stddev, b.rms, b.min_val, b.max_val, b.abs_max, b.sparsity, b.kurtosis,
+                        b.attn_entropy, b.attn_max, b.attn_sink_mass};
+    for (size_t i = 0; i < std::size(fa); ++i) {
+        if (fbits(fa[i]) != fbits(fb[i])) return false;
+    }
+    if (a.nan_count != b.nan_count || a.inf_count != b.inf_count || a.sample_count != b.sample_count ||
+        a.data_count != b.data_count || a.attn_rows != b.attn_rows || a.attn_cols != b.attn_cols ||
+        a.attn_head_idx != b.attn_head_idx || (a.anomaly_mask & ~TTRC_ANOM_LATENCY_SPIKE) != (b.anomaly_mask & ~TTRC_ANOM_LATENCY_SPIKE)) {
+        return false;
+    }
+    return std::memcmp(a.data, b.data, sizeof a.data) == 0;
+}
+
+void test_determinism() {
+    std::printf("\n-- seeded determinism (S3-4) --\n");
+    tt::demo::DemoOptions o = demo_options(8);
+    const DemoResult a = run_demo(o, nullptr);
+    const DemoResult b = run_demo(o, nullptr);
+    o.seed = 7;
+    const DemoResult c = run_demo(o, nullptr);
+    CHECK(a.ok && b.ok && c.ok, "three seeded runs");
+    CHECK(a.packets.size() == b.packets.size() && a.packets.size() == c.packets.size() && !a.packets.empty(),
+          "same packet count for every seed: " + std::to_string(a.packets.size()));
+    bool same = a.packets.size() == b.packets.size();
+    for (size_t i = 0; same && i < a.packets.size(); ++i) same = same_values(a.packets[i], b.packets[i]);
+    CHECK(same, "seed 42 twice: bit-identical statistics, tiles and sketches");
+    size_t diff = 0;
+    for (size_t i = 0; i < std::min(a.packets.size(), c.packets.size()); ++i) {
+        if (!same_values(a.packets[i], c.packets[i])) ++diff;
+    }
+    CHECK(diff > a.packets.size() / 2, "another seed changes the values: " + std::to_string(diff) + " packets differ");
+    CHECK(tt::demo::validate_options(o).empty(), "default options are valid");
+    tt::demo::DemoOptions bad = o;
+    bad.layers = 0;
+    CHECK(!tt::demo::validate_options(bad).empty(), "0 layers rejected");
+    bad = o;
+    bad.heads = 17;
+    CHECK(!tt::demo::validate_options(bad).empty(), "17 heads rejected");
+    bad = o;
+    bad.speed = std::nan("");
+    CHECK(!tt::demo::validate_options(bad).empty(), "NaN speed rejected");
+}
+
+// ---- the real binary in a pseudo-terminal -------------------------------------------------------------
+struct Child {
+    pid_t pid = -1;
+    int fd = -1;
+    std::string tail;     // the most recent output (bounded)
+    uint64_t total = 0;   // bytes read so far
+    bool exited = false;
+    int status = 0;
+};
+
+std::vector<std::string> child_env() {
+    std::vector<std::string> env;
+    for (char** e = environ; e && *e; ++e) {
+        const std::string kv = *e;
+        if (kv.rfind("TERM=", 0) == 0 || kv.rfind("COLORTERM=", 0) == 0 || kv.rfind("TENSORTRACE_SHM_NAME=", 0) == 0) {
+            continue;
+        }
+        env.push_back(kv);
+    }
+    env.push_back("TERM=xterm-256color");
+    env.push_back("COLORTERM=truecolor");
+    return env;
+}
+
+bool spawn_pty_argv(const std::string& path, std::vector<std::string> argv_s, const std::vector<std::string>& extra_env,
+                    int cols, int rows, Child* c) {
+    std::vector<char*> argv;
+    for (auto& a : argv_s) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    std::vector<std::string> env_s = child_env();
+    env_s.insert(env_s.end(), extra_env.begin(), extra_env.end());
+    std::vector<char*> envp;
+    for (auto& e : env_s) envp.push_back(e.data());
+    envp.push_back(nullptr);
+
+    struct winsize ws {};
+    ws.ws_col = static_cast<unsigned short>(cols);
+    ws.ws_row = static_cast<unsigned short>(rows);
+    std::fflush(nullptr);
+    int fd = -1;
+    const pid_t pid = forkpty(&fd, nullptr, nullptr, &ws);
+    if (pid < 0) return false;
+    if (pid == 0) { // only async-signal-safe calls until exec
+        execve(path.c_str(), argv.data(), envp.data());
+        _exit(127);
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    c->pid = pid;
+    c->fd = fd;
+    return true;
+}
+
+bool spawn_pty(const std::string& bin, const std::vector<std::string>& args, int cols, int rows, Child* c) {
+    std::vector<std::string> argv_s = {"tensortrace"};
+    argv_s.insert(argv_s.end(), args.begin(), args.end());
+    return spawn_pty_argv(bin, std::move(argv_s), {}, cols, rows, c);
+}
+
+void pump(Child* c, int wait_ms) {
+    if (c->fd < 0) return;
+    pollfd p{c->fd, POLLIN, 0};
+    if (poll(&p, 1, wait_ms) <= 0) return;
+    char buf[65536];
+    for (;;) {
+        const ssize_t n = read(c->fd, buf, sizeof buf);
+        if (n <= 0) break; // EAGAIN, or EIO once the child closed the terminal
+        c->tail.append(buf, size_t(n));
+        c->total += uint64_t(n);
+    }
+    if (c->tail.size() > (8u << 20)) c->tail.erase(0, c->tail.size() - (4u << 20));
+}
+
+bool reap(Child* c) {
+    if (c->exited) return true;
+    const pid_t r = waitpid(c->pid, &c->status, WNOHANG);
+    if (r == c->pid) c->exited = true;
+    return c->exited;
+}
+
+// Reads until `pred` holds or the timeout expires.
+bool wait_for(Child* c, const std::function<bool()>& pred, int timeout_ms) {
+    const uint64_t deadline = tt::monotonic_ns() + uint64_t(timeout_ms) * 1'000'000ull;
+    while (tt::monotonic_ns() < deadline) {
+        pump(c, 20);
+        if (pred()) return true;
+        if (reap(c)) {
+            pump(c, 0);
+            return pred();
+        }
+    }
+    return pred();
+}
+
+bool wait_exit(Child* c, int timeout_ms) {
+    const uint64_t deadline = tt::monotonic_ns() + uint64_t(timeout_ms) * 1'000'000ull;
+    while (tt::monotonic_ns() < deadline) {
+        pump(c, 20);
+        if (reap(c)) {
+            for (int i = 0; i < 5; ++i) pump(c, 10);
+            return true;
+        }
+    }
+    return false;
+}
+
+void kill_child(Child* c) {
+    if (c->pid > 0 && !reap(c)) {
+        kill(c->pid, SIGKILL);
+        waitpid(c->pid, &c->status, 0);
+        c->exited = true;
+    }
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+}
+
+int exit_code(const Child& c) {
+    if (!c.exited) return -1;
+    if (WIFEXITED(c.status)) return WEXITSTATUS(c.status);
+    if (WIFSIGNALED(c.status)) return 1000 + WTERMSIG(c.status);
+    return -2;
+}
+
+// The last "tok N" the status bar printed, or -1.
+long last_token(const std::string& out) {
+    const size_t at = out.rfind("tok ");
+    if (at == std::string::npos) return -1;
+    size_t i = at + 4;
+    long v = 0;
+    bool digits = false;
+    while (i < out.size() && out[i] >= '0' && out[i] <= '9') {
+        v = v * 10 + (out[i] - '0');
+        digits = true;
+        ++i;
+    }
+    return digits ? v : -1;
+}
+
+// Sanitizer builds report to the child's stderr, i.e. into the terminal stream.
+bool no_sanitizer_report(const std::string& out) {
+    return !has(out, "Sanitizer:") && !has(out, "runtime error:");
+}
+
+bool restored_after_last_frame(const std::string& out) {
+    const size_t on = out.rfind("\x1b[?1049h");
+    const size_t off = out.rfind("\x1b[?1049l");
+    return off != std::string::npos && (on == std::string::npos || off > on);
+}
+
+// Runs the simulator in the background (paced) while the TUI is attached.
+struct Publisher {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> steps{0};
+    std::thread thread;
+    void start() {
+        thread = std::thread([this] {
+            tt::demo::DemoOptions o;
+            o.seed = 42;
+            o.requests = 0; // until stopped
+            o.speed = 0.0;
+            o.samples = 256;
+            tt::demo::Simulator sim(o);
+            (void)sim.publish_session_meta();
+            while (!stop.load()) {
+                if (sim.step() != TTRC_OK) break;
+                ++steps;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+    void finish() {
+        stop.store(true);
+        if (thread.joinable()) thread.join();
+    }
+};
+
+void test_live_binary(const std::string& bin) {
+    std::printf("\n-- tensortrace in a pseudo-terminal --\n");
+    if (bin.empty() || access(bin.c_str(), X_OK) != 0) {
+        CHECK(false, "tensortrace binary given on the command line: '" + bin + "'");
+        return;
+    }
+    // Argument validation and the no-terminal path need no pty.
+    {
+        auto run_plain = [&](const std::vector<std::string>& args) {
+            std::vector<std::string> argv_s = {bin};
+            argv_s.insert(argv_s.end(), args.begin(), args.end());
+            std::vector<char*> argv;
+            for (auto& a : argv_s) argv.push_back(a.data());
+            argv.push_back(nullptr);
+            std::fflush(nullptr);
+            const pid_t pid = fork();
+            if (pid == 0) {
+                const int devnull = open("/dev/null", O_RDWR);
+                dup2(devnull, 0);
+                dup2(devnull, 1);
+                dup2(devnull, 2);
+                execv(bin.c_str(), argv.data());
+                _exit(127);
+            }
+            int status = 0;
+            waitpid(pid, &status, 0);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
+        };
+        CHECK(run_plain({"--help"}) == 0, "--help exits 0");
+        CHECK(run_plain({"--version"}) == 0, "--version exits 0");
+        CHECK(run_plain({"--hz", "0"}) == 2 && run_plain({"--hz", "abc"}) == 2 && run_plain({"--hz"}) == 2,
+              "invalid --hz exits 2");
+        CHECK(run_plain({"--session", "/bad name"}) == 2 && run_plain({"--bogus"}) == 2, "invalid arguments exit 2");
+        CHECK(run_plain({"--session", "/tt_none"}) == 1, "without a terminal the TUI exits 1 instead of hanging");
+    }
+
+    const std::string name = unique_name("tuipty");
+    auto cfg = make<ttrc_session_config>();
+    cfg.capacity = 1u << 13;
+    cfg.shm_name = name.c_str();
+    if (ttrc_session_open(&cfg) != TTRC_OK) {
+        CHECK(false, "open a ring for the live TUI");
+        return;
+    }
+    Publisher pub;
+    pub.start();
+    const int attach_ms = 60'000; // sanitizer builds start slowly
+    auto attached = [](Child& c) {
+        return [&c] { return has(c.tail, "\x1b[?1049h") && has(c.tail, "ATTACHED") && has(c.tail, "TOPOLOGY"); };
+    };
+
+    // Run 1: attach at 120x40, live redraws without input, resize to 80x24, help, q.
+    {
+        Child c;
+        CHECK(spawn_pty(bin, {"--session", name}, 120, 40, &c), "spawn tensortrace in a 120x40 pty");
+        const bool up = wait_for(&c, attached(c), attach_ms);
+        CHECK(up, "the TUI enters the alternate screen and attaches to the ring");
+        if (up) {
+            wait_for(&c, [&] { return last_token(c.tail) >= 0; }, 5000);
+            const long t1 = last_token(c.tail);
+            const uint64_t bytes1 = c.total;
+            wait_for(&c, [] { return false; }, 1500); // no input at all
+            const long t2 = last_token(c.tail);
+            CHECK(c.total > bytes1 && t1 >= 0 && t2 > t1,
+                  "redraws without input while packets arrive (H1): tok " + std::to_string(t1) + " -> " + std::to_string(t2));
+            const std::string frame = c.tail.substr(c.tail.size() > 200000 ? c.tail.size() - 200000 : 0);
+            CHECK(has(frame, "STREAM") && has(frame, "FLAME") && has(frame, "ANOMALIES"), "all six panels at 120x40");
+
+            struct winsize ws {};
+            ws.ws_col = 80;
+            ws.ws_row = 24;
+            const size_t mark = c.tail.size();
+            ioctl(c.fd, TIOCSWINSZ, &ws); // the kernel sends SIGWINCH to the TUI
+            const bool compact = wait_for(&c, [&] {
+                return c.tail.size() > mark && c.tail.find("1 TOPOLOGY", mark > c.tail.size() ? 0 : mark) != std::string::npos;
+            }, 10000);
+            CHECK(compact, "resized to 80x24: one panel with the tab strip");
+
+            const size_t mark2 = c.tail.size();
+            (void)!write(c.fd, "?", 1);
+            const bool help = wait_for(&c, [&] { return c.tail.find("HELP", mark2) != std::string::npos; }, 10000);
+            CHECK(help, "? opens the help overlay");
+            (void)!write(c.fd, "q", 1);
+            const bool gone = wait_exit(&c, 20000);
+            CHECK(gone && exit_code(c) == 0, "q exits with status 0 (got " + std::to_string(exit_code(c)) + ")");
+            CHECK(restored_after_last_frame(c.tail), "q leaves the alternate screen (terminal restored)");
+            CHECK(has(c.tail, "packets read"), "exit summary printed after the restore");
+            CHECK(no_sanitizer_report(c.tail), "no sanitizer report from the TUI");
+        }
+        kill_child(&c);
+    }
+    // Runs 2-4: SIGTERM, Ctrl+C through the line discipline (SIGINT), SIGHUP.
+    struct SigCase {
+        const char* what;
+        int sig;      // sent with kill(); 0 = write Ctrl+C to the terminal
+        int expected; // exit status
+    };
+    for (const SigCase& sc : {SigCase{"SIGTERM", SIGTERM, 128 + SIGTERM}, SigCase{"Ctrl+C", 0, 128 + SIGINT},
+                              SigCase{"SIGHUP", SIGHUP, 128 + SIGHUP}}) {
+        Child c;
+        CHECK(spawn_pty(bin, {"--session", name, "--hz", "30"}, 100, 30, &c), std::string("spawn for ") + sc.what);
+        const bool up = wait_for(&c, attached(c), attach_ms);
+        CHECK(up, std::string("attached before ") + sc.what);
+        if (up) {
+            if (sc.sig == 0) {
+                (void)!write(c.fd, "\x03", 1);
+            } else {
+                kill(c.pid, sc.sig);
+            }
+            const bool gone = wait_exit(&c, 20000);
+            CHECK(gone && exit_code(c) == sc.expected, std::string(sc.what) + " exits with " + std::to_string(sc.expected) +
+                                                           " (got " + std::to_string(exit_code(c)) + ")");
+            CHECK(restored_after_last_frame(c.tail), std::string(sc.what) + " restores the terminal");
+            CHECK(no_sanitizer_report(c.tail), std::string("no sanitizer report after ") + sc.what);
+        }
+        kill_child(&c);
+    }
+    pub.finish();
+    CHECK(pub.steps.load() > 0, "the background producer published while the TUI was attached");
+    CHECK(ttrc_session_close() == TTRC_OK, "close the live ring");
+    shm_unlink(name.c_str());
+}
+
+// scripts/run_demo.sh end to end: producer + TUI from one build tree, q, then cleanup.
+void test_run_demo_script(const std::string& script, const std::string& preset) {
+    std::printf("\n-- scripts/run_demo.sh in a pseudo-terminal (preset %s) --\n", preset.c_str());
+    Child c;
+    const bool spawned = spawn_pty_argv("/bin/bash", {"bash", script, "--tokens-per-s", "25"},
+                                        {"TENSORTRACE_PRESET=" + preset}, 120, 40, &c);
+    CHECK(spawned, "spawn run_demo.sh in a 120x40 pty");
+    if (!spawned) return;
+    const std::string ring = "/dev/shm/tt_demo_" + std::to_string(c.pid);
+    const bool up = wait_for(&c, [&] {
+        return has(c.tail, "ATTACHED") && has(c.tail, "tensortrace-demo/sim-16L") && has(c.tail, "TOPOLOGY");
+    }, 60'000);
+    CHECK(up, "the demo producer starts and the TUI attaches to its ring");
+    CHECK(access(ring.c_str(), F_OK) == 0, "the demo ring " + ring + " exists while running");
+    if (up) {
+        wait_for(&c, [&] { return last_token(c.tail) >= 3; }, 20'000);
+        CHECK(last_token(c.tail) >= 3, "tokens advance (" + std::to_string(last_token(c.tail)) + ")");
+        (void)!write(c.fd, "q", 1);
+        const bool gone = wait_exit(&c, 30'000);
+        CHECK(gone && exit_code(c) == 0, "q ends the demo with status 0 (got " + std::to_string(exit_code(c)) + ")");
+        CHECK(restored_after_last_frame(c.tail), "the terminal is restored");
+        CHECK(no_sanitizer_report(c.tail), "no sanitizer report from the demo or the TUI");
+    }
+    kill_child(&c);
+    CHECK(access(ring.c_str(), F_OK) != 0, "the producer is stopped and its ring removed");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::printf("\n=== headless TUI tests ===\n");
+    signal(SIGPIPE, SIG_IGN);
+    test_layout_and_text();
+    test_empty_session();
+
+    const tt::demo::DemoOptions o = demo_options();
+    tt::SessionState demo_state(tui::view_limits());
+    const DemoResult r = run_demo(o, &demo_state);
+    test_demo_session(demo_state, r, o);
+    test_keys(demo_state);
+    test_hostile();
+    test_determinism();
+    test_live_binary(argc > 1 ? argv[1] : "");
+    if (argc > 3) test_run_demo_script(argv[2], argv[3]);
+
+    std::printf("\n=== %d passed  %d failed ===\n\n", pass, fail);
+    return fail == 0 ? 0 : 1;
+}

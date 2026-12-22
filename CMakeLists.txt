@@ -123,15 +123,26 @@ target_compile_definitions(tensortrace_core PRIVATE TENSORTRACE_VERSION_STRING="
 target_link_libraries(tensortrace_core PUBLIC rt Threads::Threads)
 tensortrace_set_warnings(tensortrace_core)
 
-add_executable(tensortrace src/tui_app.cpp)
-target_include_directories(tensortrace PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(tensortrace PRIVATE tensortrace_core ftxui::screen ftxui::dom ftxui::component rt Threads::Threads)
+# Terminal UI: pure panel renderers (src/tui/panels.cpp) and the live loop (src/tui/tui_app.cpp).
+add_library(tensortrace_tui STATIC
+  src/tui/panels.cpp
+  src/tui/tui_app.cpp)
+target_link_libraries(tensortrace_tui PUBLIC tensortrace_core ftxui::screen ftxui::dom ftxui::component)
+tensortrace_set_warnings(tensortrace_tui)
+
+add_executable(tensortrace src/cli/main.cpp)
+target_link_libraries(tensortrace PRIVATE tensortrace_tui)
 set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace)
 
+# Seeded, GPU-free model simulator publishing through the C ABI (demo + TUI tests).
+add_library(tensortrace_demo_sim STATIC src/demo/demo_sim.cpp)
+target_include_directories(tensortrace_demo_sim PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
+target_link_libraries(tensortrace_demo_sim PUBLIC tensortrace_hook)
+tensortrace_set_warnings(tensortrace_demo_sim)
+
 add_executable(tensortrace_demo scripts/demo_runner.cpp)
-target_include_directories(tensortrace_demo PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(tensortrace_demo PRIVATE tensortrace_hook)
+target_link_libraries(tensortrace_demo PRIVATE tensortrace_demo_sim)
 set_target_properties(tensortrace_demo PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace_demo)
 
@@ -194,6 +205,24 @@ target_link_libraries(test_session_and_export PRIVATE tensortrace_core)
 set_target_properties(test_session_and_export PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_session_and_export)
 tensortrace_add_test(test_session_and_export test_session_and_export)
+
+# Offscreen rendering of all six panels + key handling + the live binary in a pseudo-terminal.
+add_executable(test_tui_headless tests/test_tui_headless.cpp)
+target_link_libraries(test_tui_headless PRIVATE tensortrace_tui tensortrace_demo_sim util)
+set_target_properties(test_tui_headless PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_dependencies(test_tui_headless tensortrace tensortrace_demo)
+tensortrace_set_warnings(test_tui_headless)
+# scripts/run_demo.sh finds its binaries in build/<preset>: test it when this tree is one of those.
+get_filename_component(_tt_build_parent "${CMAKE_BINARY_DIR}" DIRECTORY)
+get_filename_component(_tt_build_name "${CMAKE_BINARY_DIR}" NAME)
+set(_tt_demo_script_args "")
+if(_tt_build_parent STREQUAL "${PROJECT_SOURCE_DIR}/build")
+  set(_tt_demo_script_args "${PROJECT_SOURCE_DIR}/scripts/run_demo.sh" "${_tt_build_name}")
+endif()
+tensortrace_add_test(test_tui_headless test_tui_headless $<TARGET_FILE:tensortrace> ${_tt_demo_script_args})
+
+# The demo producer runs one seeded request end to end and exits cleanly.
+tensortrace_add_test(demo_runner_smoke tensortrace_demo --requests 1 --speed 0 --tokens-per-s 0 --quiet)
 
 # Lossless ring dump through the production ShmReader, used by the Python cross-language
 # contract test (tests/python/test_cross_lang_contract.py).

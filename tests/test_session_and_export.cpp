@@ -986,6 +986,42 @@ void test_session_attention() {
     for (int i = 0; i < 1000; ++i) f.attn(L, 9, 0, 14, 1, 32, float(i));
     CHECK(s.attention_cache_size() == 6 && s.attention(L, 9, 0) != nullptr && s.attention(L, 9, 0)->at(0, 0) == 999.0f,
           "re-published key overwritten in place; eviction order stays bounded");
+
+    // Opt-in: the newest prefill tiles of each layer survive a long decode.
+    tt::SessionLimits keep;
+    keep.attention_tiles = 12;
+    keep.prefill_keep_tiles = 100; // clamped to attention_tiles / 2 = 6
+    tt::SessionState k(keep);
+    CHECK(k.limits().prefill_keep_tiles == 6, "prefill budget clamped to half of the cache");
+    Feeder g(k);
+    const char* A = "model.layers.0.self_attn";
+    const char* B = "model.layers.1.self_attn";
+    for (uint16_t h = 0; h < 2; ++h) g.attn(A, 0, h, 8, 4, 4, 0.0f); // prefill of request 1
+    for (uint16_t h = 0; h < 2; ++h) g.attn(B, 0, h, 8, 4, 4, 0.0f);
+    for (uint64_t tok = 1; tok <= 50; ++tok) {
+        for (uint16_t h = 0; h < 2; ++h) {
+            g.attn(A, tok, h, 8, 1, 8, 0.0f);
+            g.attn(B, tok, h, 8, 1, 8, 0.0f);
+        }
+    }
+    CHECK(k.attention_cache_size() == 12 && k.attention(A, 0, 0) != nullptr && k.attention(A, 0, 1) != nullptr &&
+              k.attention(B, 0, 1) != nullptr && k.attention(A, 50, 1) != nullptr && k.attention(A, 48, 0) == nullptr,
+          "50 decode tokens later the prompt tiles are still cached beside the newest decode tiles");
+    CHECK(k.attention_tokens(A).front() == 0 && k.attention_tokens(A).back() == 50, "prefill and newest decode listed");
+    for (uint16_t h = 0; h < 2; ++h) g.attn(A, 51, h, 8, 4, 4, 1.0f); // prefill of request 2 (layer A only)
+    for (uint64_t tok = 52; tok <= 60; ++tok) g.attn(A, tok, 0, 8, 1, 8, 0.0f);
+    CHECK(k.attention(A, 0, 0) == nullptr && k.attention(A, 0, 1) == nullptr && k.attention(A, 51, 0) != nullptr &&
+              k.attention(A, 51, 1) != nullptr && k.attention(B, 0, 0) != nullptr,
+          "a newer prefill of a layer releases that layer's previous prompt tiles first");
+    for (int i = 0; i < 1000; ++i) g.attn(B, 61, 0, 8, 1, 8, float(i)); // stale entries -> compaction
+    for (uint64_t tok = 62; tok <= 100; ++tok) g.attn(B, tok, uint16_t(tok % 3), 8, 1, 8, 0.0f);
+    CHECK(k.attention_cache_size() == 12 && k.attention(A, 51, 1) != nullptr && k.attention(B, 0, 0) != nullptr &&
+              k.attention(B, 0, 1) != nullptr && k.attention(B, 100, 1) != nullptr,
+          "kept tiles survive the compaction of the eviction order");
+    for (uint64_t tok = 0; tok < 40; ++tok) {
+        for (uint16_t h = 0; h < 4; ++h) g.attn(("wide.layer" + std::to_string(tok)).c_str(), 3000, h, 4, 4, 4, 0.0f);
+    }
+    CHECK(k.attention_cache_size() == 12, "many prefill layers never exceed the cache (budget of 6 kept tiles)");
 }
 
 void test_session_tokens_and_clock() {
