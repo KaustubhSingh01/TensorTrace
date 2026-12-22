@@ -107,17 +107,22 @@ the 4456-byte payload stored as 557 64-bit words.
    session: one writer process per ring.
 3. `posix_fallocate` of the whole segment (on a filesystem without it: `ftruncate` and a write
    to every page), so a full `/dev/shm` fails here with `ENOSPC` instead of `SIGBUS` later.
-4. `mmap`, every slot's `seq` set to 0, every header field written, `write_head` = 0, and
-   `header_state = READY` stored last with release ordering.
+4. `mmap` through a second `shm_open` of the same object (checked by `st_dev` / `st_ino`), never
+   through the locked descriptor: a `flock` lasts as long as its open file description, and a
+   mapping holds that description too, so a mapped lock would outlive the producer while a
+   child it forked still ran. Then every slot's `seq` set to 0, every header field written,
+   `write_head` = 0, and `header_state = READY` stored last with release ordering.
 5. Closing stores `header_state = CLOSING` (release), unmaps, `shm_unlink`s the name while the
    lock is still held, then closes the descriptor, which releases the lock.
 
 Inside the process one mutex serializes every ring write, so any thread may publish. After
 `fork()` a `pthread_atfork` child handler only sets an atomic flag and closes the descriptor
 (both async-signal-safe); the child never touches the parent's ring, and its calls return
-`TTRC_E_DETACHED`. The epoch comes from `getrandom`, with a SplitMix64 mix of the clocks, the
-pid and an address as the fallback. When a lazy open (a publish without a session) fails, the
-publishes of the next second return that error without retrying.
+`TTRC_E_DETACHED`. The mapping it inherits is of the unlocked open, so a child that outlives
+the producer does not keep the ring looking alive. The epoch comes from `getrandom`, with a
+SplitMix64 mix of the clocks, the pid and an address as the fallback. When a lazy open (a
+publish without a session) fails, the publishes of the next second return that error without
+retrying.
 
 ## 4. Packets
 

@@ -2,12 +2,14 @@
 //
 // Concurrency model
 //   * One writer process per ring: flock(LOCK_EX | LOCK_NB) on the SHM fd for the ring's life.
+//     The ring is mapped through a second, unlocked open of the object (map_unlocked), so the
+//     lock ends with the writer's own fd, never with a mapping that outlives it.
 //   * One writer at a time inside the process: g_write_mutex around every ring write.
 //   * Slot writes follow the exact seqlock protocol in tensortrace/protocol.hpp.
 //   * The ring header is fully initialized before header_state = READY is stored (release).
 //   * fork(): the pthread_atfork child handler only sets an atomic flag and close()s the fd
 //     (async-signal-safe); the child is permanently detached and never touches the ring,
-//     the mutex, or the heap state it inherited.
+//     the mutex, or the heap state it inherited. The mapping it inherits holds no lock.
 #include "tensortrace/c_api.h"
 #include "tensortrace/protocol.hpp"
 
@@ -318,6 +320,24 @@ int allocate(int fd, uint64_t bytes) noexcept {
     return TTRC_OK;
 }
 
+// Maps the ring through a second open of the object, never through the locked fd. A flock
+// lasts as long as its open file description, and a mapping holds its description too: had
+// the locked fd been mapped, the lock (with it "writer alive" and the ring's name) would
+// outlive this process while a child forked from it still ran, or while anything held its
+// memory as it exited (a process monitor reading /proc/<pid>/stat, say).
+void* map_unlocked(const char* name, int lock_fd, uint64_t bytes) noexcept {
+    const int fd = shm_open(name, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) return MAP_FAILED;
+    struct stat lock_st{}, map_st{};
+    void* base = MAP_FAILED;
+    if (fstat(lock_fd, &lock_st) == 0 && fstat(fd, &map_st) == 0 &&
+        lock_st.st_dev == map_st.st_dev && lock_st.st_ino == map_st.st_ino) { // same object
+        base = mmap(nullptr, size_t(bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    close(fd); // the mapping keeps its own, unlocked description
+    return base;
+}
+
 int open_locked(const ttrc_session_config* cfg) noexcept {
     if (g_session.hdr != nullptr) return TTRC_OK;
     pthread_once(&g_atfork_once, register_atfork);
@@ -375,7 +395,7 @@ int open_locked(const ttrc_session_config* cfg) noexcept {
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) return fail(TTRC_E_BUSY);
     rc = allocate(fd, bytes);
     if (rc != TTRC_OK) return fail(rc);
-    void* base = mmap(nullptr, size_t(bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* base = map_unlocked(name, fd, bytes);
     if (base == MAP_FAILED) return fail(TTRC_E_IO);
 
     auto* hdr = new (base) tt::RingHeader{};

@@ -2,19 +2,22 @@
 // message (the buggy OOMFallback assertion was replaced in P0.3, audit H4; the fixed |x| > 6.0
 // outlier rule became the adaptive detector's check in P3.1, audit M4). Part 2 (P1.2)
 // covers the ShmReader: sanitizing, multi-threaded bursts, lap/drop accounting, clean close,
-// crash + takeover (epoch / inode flip), hostile segments and live corruption fuzzing.
+// crash + takeover (epoch / inode flip, also while a child the producer forked still runs),
+// hostile segments and live corruption fuzzing.
 #include "tensortrace/anomaly.hpp"
 #include "tensortrace/c_api.h"
 #include "tensortrace/protocol.hpp"
 #include "tensortrace/reader.hpp"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -299,6 +302,26 @@ int child_main(const std::string& mode, const std::string& name, const std::stri
         if (ttrc_session_open(&cfg) != TTRC_OK) return 2;
         const int count = std::atoi(arg.c_str());
         for (int i = 0; i < count; ++i) publish_sketch(uint64_t(i), 16);
+        _exit(0);
+    }
+    if (mode == "crash-fork") { // publish, fork a child that outlives us, then die (stale ring)
+        // arg = "count:release_fd:report_fd": the forked child waits for EOF on release_fd;
+        // its pid is reported on report_fd.
+        int count = 0, release_fd = -1, report_fd = -1;
+        if (std::sscanf(arg.c_str(), "%d:%d:%d", &count, &release_fd, &report_fd) != 3) return 3;
+        auto cfg = config_for(name, 64);
+        if (ttrc_session_open(&cfg) != TTRC_OK) return 2;
+        for (int i = 0; i < count; ++i) publish_sketch(uint64_t(i), 16);
+        const pid_t worker = fork(); // inherits the mapping of the ring, as a forked worker does
+        if (worker < 0) return 4;
+        if (worker == 0) {
+            char c = 0;
+            while (read(release_fd, &c, 1) < 0 && errno == EINTR) {
+            }
+            _exit(0);
+        }
+        const int32_t pid = int32_t(worker);
+        if (write(report_fd, &pid, sizeof pid) != ssize_t(sizeof pid)) return 5;
         _exit(0);
     }
     return 64;
@@ -613,6 +636,56 @@ void test_crash_and_takeover() {
     ttrc_session_close();
 }
 
+// A child forked by a producer (a data-loader worker, say) inherits its mapping of the ring. A
+// flock lasts as long as its open file description, and a mapping holds one too, so the
+// writer's lock must not sit on the description the ring is mapped through: else a crashed
+// producer looks alive, and its name cannot be taken over, for as long as such a child runs.
+void test_crash_with_forked_child() {
+    std::printf("\n[producer crash while a child it forked still runs -> stale; takeover]\n");
+    const std::string name = unique_name("crashfork");
+    int release[2] = {-1, -1}; // the forked child exits on EOF of release[0]
+    int report[2] = {-1, -1};  // the producer writes the forked child's pid to report[1]
+    if (pipe2(release, O_CLOEXEC) != 0 || pipe2(report, O_CLOEXEC) != 0) {
+        CHECK(false, "pipes to the forked child");
+        return;
+    }
+    fcntl(release[0], F_SETFD, 0); // the two ends the producer uses survive its exec
+    fcntl(report[1], F_SETFD, 0);
+    char arg[64];
+    std::snprintf(arg, sizeof arg, "20:%d:%d", release[0], report[1]);
+    const int rc = run_child("crash-fork", name, arg);
+    close(release[0]);
+    close(report[1]);
+    int32_t worker = 0;
+    const bool got_pid =
+        read(report[0], &worker, sizeof worker) == ssize_t(sizeof worker) && worker > 0;
+    close(report[0]);
+    CHECK(rc == 0 && got_pid, "child producer published 20 packets, forked a child and died");
+    CHECK(got_pid && kill(pid_t(worker), 0) == 0,
+          "the child it forked still runs, mapping the ring");
+    tt::ReaderOptions o;
+    o.name = name;
+    o.check_interval_ns = 0;
+    o.attach_retry_ns = 0;
+    tt::ShmReader r(o);
+    std::vector<tt::PacketPayload> out;
+    CHECK(r.poll(out) == 20 && sketch_ok(out[19], 16), "stale ring is still readable (20 packets)");
+    out.clear();
+    r.poll(out);
+    CHECK(r.state() == tt::ReaderState::Stale,
+          "dead producer detected via flock, its child still running");
+    bool dead_listed = false;
+    for (const tt::SessionInfo& s : tt::list_sessions()) {
+        if (s.name == name) dead_listed = !s.writer_alive && s.error.empty() && s.write_head == 20;
+    }
+    CHECK(dead_listed, "list_sessions reports it as not alive");
+    auto cfg = config_for(name, 64);
+    CHECK(ttrc_session_open(&cfg) == TTRC_OK,
+          "a new producer takes the name over while that child runs");
+    ttrc_session_close();
+    close(release[1]); // EOF: the forked child exits
+}
+
 void test_hostile_segments() {
     std::printf("\n[hostile segments are rejected before any slot is touched]\n");
     struct Case {
@@ -802,6 +875,7 @@ int main(int argc, char** argv) {
     test_lap_and_tail();
     test_close_and_restart();
     test_crash_and_takeover();
+    test_crash_with_forked_child();
     test_hostile_segments();
     test_live_fuzz();
     test_auto_discovery();
