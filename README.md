@@ -1,95 +1,176 @@
 # TensorTrace
 
-A lightweight, non-invasive telemetry and TUI debugger for local transformer models.
-Hook into llama.cpp or any PyTorch/HuggingFace model and watch every layer execute in real time — attention matrices, activation stats, latency, and anomalies — without touching a single line of model code.
+TensorTrace shows what a transformer does inside, layer by layer, while it generates. It hooks a
+PyTorch / Hugging Face model or a llama.cpp model without changing the model's code, streams
+per-layer statistics, timings, attention tiles and anomaly flags through a shared-memory ring,
+and draws them live in a six-panel terminal UI. A run can be recorded, replayed, compared with
+another run (a bf16 reference against a quantized build, with SNR / cosine / relative-L2 gates
+for CI) and exported to Perfetto.
 
 ```
- [Tab] Cycle Focus  |  [Q] Quit  |  [E] Export JSONL
-╔══ MODEL TOPOLOGY ══════════════╗╔══ LIVE PACKET STREAM ══════════════════════════════════╗
-║ ▼ llama-3-8b                   ║║  ID  │ TIMESTAMP    │ TYPE        │ DEVICE    │ LATENCY ║
-║   ► embed_tokens               ║║  104 │ 21:14:02.110 │ Attn(Self)  │ CUDA[0]   │ 1.2 ms  ║
-║   ▼ layers                     ║║  105 │ 21:14:02.114 │ MLP         │ CUDA[0]   │ 3.5 ms  ║
-║    ▼ layers.1 [pinned]         ║║  106 │ 21:14:02.119 │ LayerNorm   │ CPU       │ 0.4 ms  ║
-║      ● layers.1.self_attn      ║╚════════════════════════════════════════════════════════╝
-╚════════════════════════════════╝
-╔══ ATTENTION MATRIX  head:[0] ════════════════════════════════════════════════════════════╗
-║      0   1   2   3   4   5   6   7                                                       ║
-║   0  █   ░   ░   ░   ░   ░   ░   ░      range:[0.012 → 0.891]  view:[0:7 × 0:7]         ║
-║   1  ▓   █   ░   ░   ░   ░   ░   ░      [n/p] head  [hjkl] pan  [F] fullscreen          ║
-║   2  ▒   ▒   █   ░   ░   ░   ░   ░                                                       ║
-╚══════════════════════════════════════════════════════════════════════════════════════════╝
-╔══ RUNTIME METRICS ═════════════╗╔══ ANOMALY LEDGER ══════════════════════════════════════╗
-║ Layer   : layers.1.self_attn   ║║ ⚠ 21:14:02.114  OUTLIER |x| ×12.1  layers.5.self_attn ║
-║ Shape   : [1, 8, 4096]         ║║ ✖ 21:14:02.891  CUDA OOM Fallback  layers.7.mlp       ║
-║ Sparsity: ████████░░░░  57%    ║╚════════════════════════════════════════════════════════╝
-║ Latency : 1.214 ms  ✓          ║
-╚════════════════════════════════╝
+╭ TOPOLOGY  83 layers · 85 node… ──╮╭ STREAM  8.1k packets · live ─────────────────────────────────────────────────────╮
+│ ▾ model                          ││      ID TIME         TYPE P  TOKEN LAYER / DETAIL               LATENCY FLAGS    │
+│   • embed_tokens        54.8 us  ││    8086 18:27:39.397 TOKN D     48 token 48 · 1 tok             5.75 ms          │
+│   ▾ layers                       ││    8085 18:27:39.397 STAT D     48 lm_head                      53.7 us          │
+│     ▾ 0                327.0 us  ││    8084 18:27:39.397 SKCH D     48 lm_head ×256                       -          │
+│       • input_layernorm 53.6 us  ││    8083 18:27:39.397 STAT D     48 model.norm                   52.8 us          │
+│       • self_attn       76.6 us  ││    8082 18:27:39.397 STAT D     48 model.layers.15             334.2 us          │
+│       • post_attention… 53.5 us  ││    8081 18:27:39.397 SKCH D     48 model.layers.15 ×256               -          │
+│       • mlp             68.3 us  ││    8080 18:27:39.397 STAT D     48 model.layers.15.mlp          57.9 us          │
+│     ▾ 1                305.4 us  ││    8079 18:27:39.397 STAT D     48 …5.post_attention_layernorm  70.0 us          │
+│       • input_layernorm 52.0 us  ││    8078 18:27:39.397 STAT D     48 model.layers.15.self_attn    73.6 us          │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────╯
+╭ ATTENTION  model.layers.9.self_attn ───────────────────────────────╮╭ METRICS  follows cursor / bottleneck ──────────╮
+│ head 0/16 (4 traced) · live                                        ││ model.layers.9.self_attn                       │
+│ prefill t0 · q28×k28              decode t48 · q1×k76 ↓1×32        ││ attention · cpu · bf16 · 1×1×2048 · #9 · 16 he…│
+│ q0 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   0.16 █                           ││ token 48 decode · 1 call                       │
+│ q3 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                           ││ mean  0.0045   std   0.5068   rms   0.5068     │
+│ q7 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                           ││ min   -2.0087  max   1.6470   |x|mx 2.0087     │
+│q10 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                           ││ sparsity ▱▱▱▱▱▱▱▱   0.0%   nan 0  inf 0        │
+│q14 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                          ▂││ kurtosis 0.029 excess                          │
+│q17 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                         ▃█││ attention H 2.884  max 0.674  sink 0.042       │
+│q21 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █                     ▂▂▆███││ latency  incl 89.4 us  flame 89.4 us           │
+│q24 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀        █           ▁▁▁▁▁▂▂▄▆███████││ drift W=16  t33-48 vs t17-32                   │
+│ H 3.33  max 15.5%  sink 15.5%  ■ sink col 0                        ││ rms      -0.0007 ▼    |x|max   +0.294 ▲        │
+╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
+╭ ANOMALIES  7 total ──────────────────────────────────────╮╭ FLAME  window 16 tok · s: scope ─────────────────────────╮
+│ ✖    t38 INF          lm_head                       inf 2││ ….9.input_layernorm ███████████████████    1.7%   1.55 ms│
+│ ✖    t38 INF          lm_head                       inf 2││ …layers.4.self_attn ██████████████████▉    1.7%   1.55 ms│
+│ ▲    t30 LATENCY      model.layers.9.mlp          69.7 us││ …layers.9.self_attn █████████████████▊     1.6%   1.46 ms│
+│ ▲    t22 SINK         …ayers.3.self_attn          H 1.982││ …ayers.10.self_attn ████████████████▌      1.5%   1.35 ms│
+│ ▲    t22 ENTROPY,SINK …ayers.3.self_attn    H 0.53 (3.00)││ …layers.2.self_attn ████████████████▏      1.5%   1.32 ms│
+│ ▲    t14 OUTLIER      …del.layers.11.mlp  |x| 48.00 ×14.1││ …layers.3.self_attn ████████████████▏      1.5%   1.31 ms│
+│ ✖     t6 NAN          model.layers.7.mlp            nan 3││ …layers.1.self_attn ████████████████       1.5%   1.30 ms│
+│                                                          ││ …ayers.13.self_attn ████████████████       1.5%   1.30 ms│
+│                                                          ││ …layers.5.self_attn ███████████████▊       1.4%   1.29 ms│
+│                                                          ││ …layers.8.self_attn ███████████████▊       1.4%   1.28 ms│
+│                                                          ││ total 89.19 ms · 83 layers · exclusive time, nothing cou…│
+╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
+ j/k move · Space fold · Enter select · +/- all · n/p head · Tab panel · f zoom · c compare · … · ? help · q quit
+ ● ATTACHED /tt_tuitest_3788_1 │ tensortrace-demo/sim-16L bf16 │ tok 48 │ 1.6k pkt/s │ read 8.1k drop 0 corrupt 0
 ```
 
-## Quick start
+<sub>The TUI at 120×40 on the seeded demo producer's packets: a frame rendered offscreen by the
+test suite (`TT_TUI_DUMP=DIR ctest --preset release -R test_tui_headless`).</sub>
 
-### Prerequisites
-- Linux (Ubuntu 20.04+)
-- CMake 3.20+, GCC 9+ or Clang 10+
-- Git
+## What works, and how it was checked
 
-### Build and run
+| Part | What it does | Status |
+|------|--------------|--------|
+| PyTorch / Hugging Face producer | `trace_session(model, mode="fast" \| "deep")` and `tensortrace-py run-hf`: per-layer statistics and timings (CUDA events or the CPU clock), the real attention weights of eager-attention models, activation sketches | Verified on CPU and on CUDA (RTX 4050 Laptop GPU, torch 2.14.1+cu130, transformers 5.27.1) with Qwen2.5-0.5B-Instruct and a synthetic Qwen2 model; traced greedy generation is token-identical to an untraced run |
+| llama.cpp / ggml producer | A `cb_eval` callback with a tensor-name allowlist: strided sampling of whole tensors, F16 / BF16 / quantized dequantization, attention metrics and tiles | Built and tested against llama.cpp v1.2.0 (`7b923e6`) on its CPU backend, including a traced Qwen2.5-0.5B-Instruct Q4_K_M run. **GPU offload has not been run**: no CUDA build of llama.cpp was available |
+| C ABI | `libtensortrace_hook.so` (`include/tensortrace/c_api.h`): any language can publish packets | Every producer above uses it; the Python binding checks its layouts at import |
+| Demo producer | `tensortrace_demo`: a seeded 16-layer prefill + decode simulator with scripted NaN / outlier / sink / latency / Inf anomalies; no GPU or model | Verified |
+| Live TUI | Six panels (topology, packet stream, attention heatmap, metrics, anomalies, flame graph) at ~25 Hz: all six from 110×32, one at a time down to 60×16 | Offscreen renders at 60×16 to 200×60, every key, and the binary in a pty |
+| Record, replay, diff, export | `.ttrc` recordings (CRC-32 per packet), replay into the TUI, per-layer diffs with CI gates, Perfetto / JSONL / CSV / Parquet exports | Verified end to end; damaged recordings fuzzed byte by byte |
+| Install | `cmake --install`, a CMake package (`find_package(TensorTrace)`), an editable Python package | Verified (a consumer project is built and run against the installed package) |
+| Docker image | `Dockerfile`: release build + `ctest`, demo as the default command | Written, **not built** (no Docker on the development machine) |
+| CI | `.github/workflows/ci.yml`: every preset, sanitizers, llama.cpp, lint, pytest, Docker | Each job's commands were run locally; the workflow itself first runs on GitHub with the pull request |
+
+## Quick start: the demo, no GPU or model
+
+Needs Linux, CMake 3.20 or newer, a C++17 compiler and git (tested on Ubuntu 24.04 under WSL2
+with GCC 13.3; no other compiler was tried). The first configure fetches FTXUI v5.0.0.
 
 ```bash
-# unzip and enter
-unzip TensorTrace.zip && cd TensorTrace
-
-# build everything (downloads ftxui automatically, ~2 min first time)
-./scripts/build.sh
-
-# run tests — must see: 15 passed  0 failed
-./scripts/run_tests.sh
-
-# run the demo (seeded 16-layer simulator + live six-panel TUI, no GPU needed; q quits)
-./scripts/run_demo.sh          # = ./build/release/bin/tensortrace demo
+git clone https://github.com/KaustubhSingh01/TensorTrace && cd TensorTrace
+./scripts/build.sh                       # the release preset, into build/release
+./build/release/bin/tensortrace demo     # q quits, ? lists every key
 ```
 
-### Installing
+`./scripts/run_tests.sh` checks the shell scripts and runs `ctest --preset release` (11 suites).
+`docs/PORTFOLIO_DEMO.md` walks through the demo, a recording, a diff and a Perfetto trace, and
+how to capture them as a terminal GIF and a screenshot.
+
+## Quick start: a PyTorch / Hugging Face model
+
+The Python package (a ctypes binding, the PyTorch tracer and the `tensortrace-py` command) loads
+`build/release/lib/libtensortrace_hook.so` in an editable install, or the library that
+`TENSORTRACE_LIB` names. Python 3.10 or newer (tested with 3.12.3):
 
 ```bash
-# the binaries, libtensortrace_hook.so, the static consumer core and ggml bridge, the headers and
-# a CMake package (lib/cmake/TensorTrace); installed binaries find the library via RUNPATH
-# $ORIGIN/../lib
-cmake --install build/release --prefix ~/.local/tensortrace
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[torch]"   # install a CUDA torch first if you want one
+
+# terminal 1: a seeded synthetic tiny Qwen2 model (no download); the ring stays open 60 s afterwards
+.venv/bin/tensortrace-py run-hf --synthetic-tiny --device cpu --mode deep --session /tt_tiny --hold 60
+# terminal 2
+./build/release/bin/tensortrace --session /tt_tiny
 ```
 
-A C or C++ project publishes or reads through the package:
+In your own code:
 
-```cmake
-find_package(TensorTrace 2.0 REQUIRED)   # configure with -DCMAKE_PREFIX_PATH=<prefix>
-target_link_libraries(my_producer PRIVATE TensorTrace::tensortrace_hook)  # the C ABI (c_api.h)
-target_link_libraries(my_tool PRIVATE TensorTrace::tensortrace_core)      # reader, .ttrc, diff, exporters (C++17)
+```python
+from tensortrace.torch_hook import trace_session
+
+with trace_session(model, mode="fast") as tracer:  # or mode="deep"
+    model.generate(**inputs, max_new_tokens=32)
+print(tracer.summary())
 ```
 
-`TensorTrace::tensortrace_ggml` is the llama.cpp bridge (`ggml_bridge.h`): a stub unless the
-build had `TENSORTRACE_WITH_LLAMA=ON`, and then it links the llama.cpp checkout it was built
-against by absolute path. A sanitizer build's package must be linked with the same
-`-fsanitize` flags. `tests/install_consumer` is such a project: the `install_consumer` test
-installs the build tree into `build/<preset>/install-test`, builds the project against it and
-runs it and the installed binaries, on every preset.
+Fast mode hooks the transformer blocks, the norms and `lm_head`. On CUDA it times every hooked
+call with CUDA events, and on CPU with `perf_counter_ns`. Each output is sampled with a
+deterministic stride (at most 65,536 values, no RNG, never a full-size copy). All statistics for
+a step are computed on the device in a few batched reductions (one per output-size class), with
+one device-to-host copy and one stream sync per step. Deep mode also hooks the attention and MLP
+modules and publishes activation sketches. For a model loaded with
+`attn_implementation="eager"` it captures the real `[batch, heads, queries, keys]` attention of
+prefill and decode steps: per head, the entropy, the largest weight and the sink mass are
+computed exactly on the device, and the first `max_heads` heads (default 4) are published as
+32 × 32 tiles, which the TUI's `n` / `p` keys flip through. An SDPA or FlashAttention model
+returns no weights: it gets a single warning and no attention data. Every hook is removed when
+the `with` block exits, even if the block or the model raises, and the torch RNG state is left
+exactly as it was.
 
-The Python package (the ctypes binding, the PyTorch tracer and `tensortrace-py`) has no
-required dependencies; the extras add PyTorch, transformers and accelerate (`torch`), pyarrow
-(`parquet`) and pytest / ruff (`dev`). In editable mode it loads
-`build/release/lib/libtensortrace_hook.so` (then `build/debug`) unless `TENSORTRACE_LIB` names a
-library:
+`tensortrace-py run-hf` (also `python -m tensortrace`) loads a model by Hugging Face id or local
+directory, traces one `generate()` call into a ring and prints the generated text:
 
 ```bash
-uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # or: pip install -e ".[dev]"
-uv pip install --python .venv/bin/python -e ".[dev,torch,parquet]"      # install a CUDA torch first if you want one
-export TENSORTRACE_LIB=~/.local/tensortrace/lib/libtensortrace_hook.so  # e.g. an installed library
+# deep mode loads the model with eager attention so the real attention weights can be captured
+.venv/bin/tensortrace-py run-hf --model Qwen/Qwen2.5-0.5B-Instruct --mode deep --max-new-tokens 16 \
+    --prompt "Explain attention in two sentences." --session /tt_qwen
 ```
 
-`docker build -t tensortrace .` builds the release preset, runs ctest and keeps the binaries in
-a runtime image whose default command is the demo (`docker run --rm -it tensortrace`). It has
-not been built on the development machine, which has no Docker.
+Deep mode refuses a prompt longer than `--max-prompt-tokens` (default 128) instead of
+truncating it. `--local-files-only` and `--revision` run a downloaded snapshot offline, and
+`--json` prints a summary on stdout (tokens/s, steps, packets, syncs, device-to-host copies).
+The session manifest records the backend, dtype, device, timing source, seed and a hash of the
+prompt's token ids, not the prompt text. Exit codes: 0 done, 1 the model failed to load or
+tracing failed, 2 bad arguments, 130 / 143 / 129 after SIGINT / SIGTERM / SIGHUP; hooks are
+removed and the ring is closed on each of these paths.
 
-### The `tensortrace` command
+## Quick start: a llama.cpp model
+
+The bridge is optional and needs a llama.cpp checkout built with CMake. Verified with v1.2.0 on
+the CPU backend, built as CI builds it:
+
+```bash
+git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp ../llama.cpp
+cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+    -DGGML_CUDA=OFF -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
+    -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF \
+    -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+cmake --build ../llama.cpp/build -j "$(nproc)"
+
+./scripts/build.sh --preset llama --with-llama ../llama.cpp      # -> build/llama
+./build/llama/bin/llama_cli_example -m model.gguf --mode deep --session tt_llama --hold 30
+./build/release/bin/tensortrace --session tt_llama                # in a second terminal
+```
+
+In your own program, create a tracer and set `cb_eval` before the context is created
+(`include/tensortrace/ggml_bridge.h`, `examples/llama_cli_example.cpp`):
+
+```c
+ttrc_ggml_tracer* tr = NULL;
+ttrc_ggml_tracer_create(NULL, &tr);           /* allowlist: TTRC_GGML_ALLOW_FAST */
+cparams.cb_eval = ttrc_ggml_eval_callback;
+cparams.cb_eval_user_data = tr;
+/* around every llama_process() call: */
+ttrc_ggml_step_begin(tr, token_index, TTRC_PHASE_DECODE, n_past, n_tokens);
+llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+ttrc_ggml_step_end(tr);
+```
+
+## The `tensortrace` command
 
 | Command | What it does |
 |---------|--------------|
@@ -109,90 +190,7 @@ file, a failed gate, a demo producer that failed), 2 invalid arguments, 128 + N 
 ring; if `tensortrace` itself is killed, the kernel sends the producer SIGTERM and it closes and
 removes its ring. `--headless` runs the producer alone in the foreground, on `--name` or the
 producer's own `/tt_<pid>_<epoch>` name (printed at start), so it can be recorded from a second
-terminal:
-
-```bash
-# terminal 1: waits for the session, then records until its producer closes it
-./build/release/bin/tensortrace record --session /tt_demo -o demo.ttrc
-# terminal 2: two seeded requests, no TUI
-./build/release/bin/tensortrace demo --headless --name /tt_demo --requests 2
-```
-
-### With a real llama.cpp model
-
-The llama.cpp bridge is optional: it is built against a llama.cpp checkout that was itself built with CMake (verified with llama.cpp v1.2.0, CPU build) and traces the tensors named in an allowlist through llama.cpp's `cb_eval` callback, with no change to llama.cpp.
-
-```bash
-./scripts/build.sh --preset llama --with-llama /path/to/llama.cpp   # -> build/llama
-./build/llama/bin/llama_cli_example -m model.gguf --mode deep --session tt_llama --hold 30
-
-# in a second terminal:
-./build/release/bin/tensortrace --session tt_llama
-```
-
-In your own program, create a tracer and set `cb_eval` before the context is created (`include/tensortrace/ggml_bridge.h`, `examples/llama_cli_example.cpp`):
-
-```c
-ttrc_ggml_tracer* tr = NULL;
-ttrc_ggml_tracer_create(NULL, &tr);           /* allowlist: TTRC_GGML_ALLOW_FAST */
-cparams.cb_eval = ttrc_ggml_eval_callback;
-cparams.cb_eval_user_data = tr;
-/* around every llama_process() call: */
-ttrc_ggml_step_begin(tr, token_index, TTRC_PHASE_DECODE, n_past, n_tokens);
-llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
-ttrc_ggml_step_end(tr);
-```
-
-### From Python (PyTorch)
-
-```python
-from tensortrace.torch_hook import trace_session
-
-with trace_session(model, mode="fast") as tracer:  # or mode="deep"
-    model.generate(**inputs, max_new_tokens=32)
-print(tracer.summary())
-```
-
-Fast mode hooks the transformer blocks, the norms and `lm_head`. On CUDA it times every
-hooked call with CUDA events, and on CPU with `perf_counter_ns`. Each output is sampled with
-a deterministic stride (at most 65,536 values, no RNG, never a full-size copy). All statistics
-for a step are computed on the device in a few batched reductions (one per output-size class),
-with one device-to-host copy and one stream sync per step. Deep mode also hooks the attention and MLP modules and publishes activation
-sketches. For a model loaded with `attn_implementation="eager"` it captures the real
-`[batch, heads, queries, keys]` attention of prefill and decode steps. Per head, the entropy, the
-largest weight and the sink mass are computed exactly on the device. The first `max_heads` heads
-(default 4) are published as 32 x 32 tiles, which the TUI's `n` / `p` keys flip through. An
-SDPA or FlashAttention model returns no weights: it gets a single warning and no attention data.
-Every hook is removed when the `with` block exits, even if the block or the model
-raises. Python publishes only through `libtensortrace_hook.so` via the verified ctypes
-binding `python/tensortrace/_ffi.py`, and has no copy of the wire format.
-
-### Tracing a Hugging Face model from the command line
-
-Installing the package into the venv (`uv pip install -e .`) adds `tensortrace-py`, also
-available as `python -m tensortrace`. `run-hf` loads a model, traces one `generate()` call
-into a ring and prints the generated text:
-
-```bash
-# a Hugging Face id or a local directory (no model is built in); deep mode loads it with
-# eager attention so the real attention weights can be captured
-tensortrace-py run-hf --model Qwen/Qwen2.5-0.5B-Instruct --mode deep --max-new-tokens 16 \
-    --prompt "Explain attention in two sentences." --session /tt_qwen
-
-# offline: the seeded synthetic tiny Qwen2 model; --hold keeps the ring open afterwards
-tensortrace-py run-hf --synthetic-tiny --device cpu --mode deep --session /tt_tiny --hold 60
-
-# in a second terminal, while it runs:
-./build/release/bin/tensortrace --session /tt_tiny
-```
-
-Deep mode refuses a prompt longer than `--max-prompt-tokens` (default 128) instead of
-truncating it. `--local-files-only` and `--revision` run a downloaded snapshot offline, and
-`--json` prints a summary on stdout (tokens/s, steps, packets, syncs, device-to-host copies).
-The session manifest records the backend, dtype, device, timing source, seed and a hash of the
-prompt's token ids, not the prompt text. Exit codes: 0 done, 1 the model failed to load or
-tracing failed, 2 bad arguments, 130 / 143 / 129 after SIGINT / SIGTERM / SIGHUP; hooks are
-removed and the ring is closed on each of these paths.
+terminal.
 
 ### Recording and replaying a session
 
@@ -200,20 +198,22 @@ removed and the ring is closed on each of these paths.
 never through a symlink); `tensortrace replay` plays it back into the same six panels:
 
 ```bash
-# record the newest live session (or --session NAME) until its producer closes it, or Ctrl+C
-./build/release/bin/tensortrace record -o run.ttrc
+# terminal 1: waits for the session, then records until its producer closes it (or Ctrl+C)
+./build/release/bin/tensortrace record --session /tt_demo -o run.ttrc
+# terminal 2: two seeded requests, no TUI
+./build/release/bin/tensortrace demo --headless --name /tt_demo --requests 2
 
 # replay at the recorded pace; --speed 0 plays as fast as possible, --paused starts paused
 ./build/release/bin/tensortrace replay run.ttrc
 ```
 
-A `.ttrc` file is a 24-byte header (`TTRCFIL1`, format version, packet size, manifest length,
-flags), the run manifest as JSON (model, backend, dtype, device, host, session, seed, ...),
-then one record per packet: its length, its CRC-32 and the 4456-byte packet. The reader refuses
-a wrong magic, version, packet size, flags or manifest, and stops at the first truncated record
-or checksum mismatch: the replay shows everything before it and names the damaged record.
-Idle gaps longer than a second are shortened to one second, and the anomaly detector judges the
-replay again with the same options as the live TUI.
+A `.ttrc` file is a 24-byte header, the run manifest as JSON (model, backend, dtype, device,
+host, session, seed, ...), then one record per packet: its length, its CRC-32 and the 4456-byte
+packet (`docs/PROTOCOL.md`). The reader refuses a wrong magic, version, packet size, flags or
+manifest, and stops at the first truncated record or checksum mismatch: the replay shows
+everything before it and names the damaged record. Idle gaps longer than a second are shortened
+to one second, and the anomaly detector judges the replay again with the same options as the
+live TUI.
 
 `record` stops when the producer closes its session, dies or restarts, after `--duration` or
 `--max-packets`, or on Ctrl+C / SIGTERM / SIGHUP, and always ends the file on a whole record;
@@ -294,6 +294,95 @@ columns, flattened (NaN / Inf are null, as in JSONL). Outputs are created 0600, 
 symlink, and an existing file is replaced only with `--force`. Exit codes: 0 when the whole
 recording was exported, 1 when it is damaged (the output holds every record before the damage),
 2 for invalid arguments, a recording that cannot be opened or an output that cannot be written.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph producer["producer process"]
+        PT["PyTorch / Hugging Face model<br/>forward hooks, ctypes binding"]
+        LC["llama.cpp<br/>cb_eval callback, ggml bridge"]
+        DM["tensortrace_demo<br/>seeded simulator"]
+        CA["your C / C++ code<br/>c_api.h"]
+        HK["libtensortrace_hook.so<br/>statistics, timing frames, seqlock writer"]
+        PT --> HK
+        LC --> HK
+        DM --> HK
+        CA --> HK
+    end
+    HK --> RING[("/dev/shm/tt_&lt;pid&gt;_&lt;epoch&gt;<br/>ring of 4480-byte slots, mode 0600")]
+    RING --> TUI["tensortrace attach / demo<br/>six-panel TUI, ~25 Hz"]
+    RING --> REC["tensortrace record"]
+    REC --> TTRC[("run.ttrc<br/>manifest + CRC-32 per packet")]
+    TTRC --> RP["tensortrace replay"]
+    TTRC --> DF["tensortrace diff<br/>per-layer deltas, CI gates"]
+    TTRC --> EX["tensortrace export<br/>Perfetto, JSONL, CSV"]
+    TTRC --> PQ["tensortrace-py export-parquet"]
+```
+
+The same in plain text:
+
+```
+    PyTorch model            llama.cpp          tensortrace_demo       your C / C++ code
+   forward hooks,        cb_eval callback,      seeded simulator,          the C ABI
+   ctypes binding           ggml bridge          no GPU or model           (c_api.h)
+          │                      │                      │                      │
+          └──────────────────────┴──────────┬───────────┴──────────────────────┘
+                                            ▼
+            libtensortrace_hook.so: statistics, timing frames, seqlock writer
+                                            │ one writer process per ring (flock), mode 0600
+                                            ▼
+    /dev/shm/tt_<pid>_<epoch>: [192 B header][slot 0] ... [slot N-1], 4480 B per slot
+                                            │ readers copy slots without taking a lock
+                      ┌─────────────────────┴─────────────────────┐
+                      ▼                                           ▼
+         tensortrace (attach, demo)                      tensortrace record
+            six-panel TUI, ~25 Hz                                 │
+                                                                  ▼
+                                               run.ttrc: manifest + CRC-32 per packet
+                                                                  │
+            ┌──────────────────────┬──────────────────────────────┼──────────────────────┐
+            ▼                      ▼                              ▼                      ▼
+   tensortrace replay      tensortrace diff              tensortrace export       tensortrace-py
+   the same six panels     per-layer deltas,            Perfetto, JSONL, CSV      export-parquet
+                               CI gates
+```
+
+Every producer publishes through one C ABI into a POSIX shared-memory ring that it alone
+writes; readers map the ring read-only and never slow the producer down. `docs/PROTOCOL.md`
+specifies the wire format, the memory model, the `.ttrc` format and the security model.
+
+## Design highlights
+
+- **A seqlock ring that cannot stall the model.** Each 4480-byte slot holds a sequence word and
+  the packet as 557 relaxed atomic 64-bit words. The writer marks the slot odd, issues a release
+  fence, stores the words, then publishes the even sequence and the write head with release
+  stores; a reader copies the words into a local buffer and re-checks the sequence after an
+  acquire fence. The producer never waits: a reader that falls a lap behind loses the oldest
+  packets and counts them. No packet object ever lives in shared memory, and every layout
+  offset is a `static_assert`.
+- **One C ABI for every producer.** PyTorch (through ctypes), llama.cpp and the demo all publish
+  through `libtensortrace_hook.so`. Every parameter struct starts with `struct_size` and
+  `abi_version`, the library describes its own layouts and constants, and the Python binding
+  checks every field offset against them at import: Python has no copy of the wire format.
+- **Readers treat producers as untrusted.** The header is validated before a slot is read, each
+  packet's id and session epoch are checked, every field is clamped before use, and producer
+  strings pass through a terminal-safe filter (control characters, bidi controls and invalid
+  UTF-8 never reach the terminal). Recordings add a CRC-32 per packet and are fuzzed at every byte.
+- **Exact numbers for quantization diffs.** SNR, cosine, relative L2, max abs error and outlier
+  amplification over fixed-stride sketches of the same tensor, summed in double precision and
+  tested against closed forms and a long-double reference, with gates for CI.
+- **Adaptive anomaly detection.** Each layer is judged against its own robust baseline (EWMA
+  centre, MAD scale), separately for prefill and decode; a spike cannot poison the baseline.
+- **Perfetto interop.** Recordings become Chrome / Perfetto traces with call trees rebuilt from
+  completion order and depth, exact-nanosecond nesting, anomaly instants and latency counters.
+- **Cheap where it counts.** Strided sampling without RNG and without full-size copies, batched
+  on-device reductions, one device-to-host copy and one sync per step; hooks are removed in
+  `finally`, and traced greedy generation is token-identical to an untraced one.
+- **Built to be checked.** `-Wall -Wextra -Wpedantic -Werror` on every target, every C++ suite
+  under AddressSanitizer + UBSan and ThreadSanitizer, the Python suite against the sanitized
+  library too, private files (0600 rings and outputs, 0700 export directories, no fixed `/tmp`
+  paths, no symlinks followed) and clean exits on SIGINT, SIGTERM and SIGHUP.
 
 ## Overhead
 
@@ -382,67 +471,6 @@ leaves out whole keys, marked `…`, and always keeps `? help · q quit`.
 
 The replay keys are bound only in `tensortrace replay`, where its `?` help lists them first.
 
-## File map
-
-| File | Purpose |
-|------|---------|
-| `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
-| `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
-| `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
-| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/list.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp`, `src/cli/export.cpp`, `src/cli/demo.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; the command table (`attach`, `list`, `record`, `replay`, `diff`, `export`, `demo`, `help`); `list` of the sessions in shared memory; `record` and `replay` of `.ttrc` files; `diff` of two recordings; `export` to Perfetto / JSONL / CSV; `demo` runs the demo producer under the TUI |
-| `src/core/diff.cpp` | Cross-run diff: alignment by (phase, token, layer), exact sketch metrics, regression gates, JSON and table reports |
-| `src/core/perfetto.cpp` | Perfetto / Chrome Trace Event export: call trees rebuilt from completion order and depth, exact-nanosecond nesting, anomaly instants, latency counters, run metadata |
-| `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
-| `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
-| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the help overlay at every size, the binary in a pty, `record` / `replay` end to end, the command line (help, every argument error, `list` live / stale / JSON, `demo` in a pty on q / SIGTERM / SIGKILL, `demo --headless` recorded) |
-| `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
-| `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
-| `tests/test_perfetto.cpp` | Perfetto export tests: every document against Perfetto's importer rules, exact layouts, clipping and orphans, anomaly verdicts equal to a `SessionState`'s, metadata, hostile input, the memory guard |
-| `tests/python/test_cli_and_diff.py` | End to end: a Python producer → ring → `tensortrace record` → `tensortrace diff` / `export` / `tensortrace-py export-parquet`, every metric against a double-precision reference, Perfetto traces against the importer's rules and the recorded tree, every exit code |
-| `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
-| `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
-| `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
-| `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring; `export-parquet` |
-| `python/tensortrace/parquet_export.py` | `export-parquet`: a recording (decoded by `tensortrace export --format jsonl`) or JSONL as a typed Parquet table |
-| `tests/test_ggml_bridge.cpp` | Bridge tests: the stub's contract, or real ggml tensors (F32 / F16 / BF16 / Q4_0 / Q8_0 / Q4_K, views, backend buffers) read back through the `ShmReader` |
-| `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
-| `benchmarks/bench_overhead.py`, `benchmarks/results/` | Tracer overhead benchmark: baseline vs fast vs deep (tok/s, TTFT, ITL p50 / p95 / p99, peak VRAM or RSS, exact greedy token match, `nvidia-smi` clocks and throttle reasons); the raw JSON of each configuration and the generated `RESULTS.md` |
-| `tests/python/test_bench_overhead.py` | The benchmark end to end on a small synthetic model: rotated rounds, JSON and table, exact token match, argument errors, no ring left behind |
-| `cmake/TensorTraceConfig.cmake.in`, `cmake/test_install_consumer.cmake`, `tests/install_consumer/` | The CMake package (`find_package(TensorTrace)`) and the `install_consumer` test: install into the build tree, build a project against it, run it and the installed binaries |
-| `.github/workflows/ci.yml` | CI: the `debug`, `release`, `asan-ubsan` and `tsan` presets (build + `ctest`, the CLI smoke test on release), the `llama` preset against llama.cpp v1.2.0 built from source, `bash -n` + `ruff`, `pytest` with CPU torch and pyarrow, and the Docker image |
-| `scripts/ci_smoke.sh` | CLI smoke test: a headless demo recorded by `tensortrace record`, `list`, `diff` of the run against itself at zero-error gates, Perfetto / JSONL / CSV exports checked against the recording, and `replay` in an 80×24 pty (`scripts/ci_smoke.sh [BUILD_DIR]`) |
-| `Dockerfile` | CPU image: the build stage builds the `release` preset and runs `ctest`; the runtime stage holds the binaries, `libtensortrace_hook.so` and `run_demo.sh` |
-| `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
-
-## Architecture
-
-```
-Model process (llama.cpp or PyTorch)
-  │
-  ├── llama_context_params.cb_eval   ← ggml scheduler callback, no llama.cpp changes
-  │     └── ggml_bridge.cpp (ttrc_ggml_eval_callback)
-  │
-  └── register_forward_hook()    ← PyTorch API
-        └── tensortrace._ffi (ctypes)
-              │
-              ▼
-        hook.cpp  (libtensortrace_hook.so)
-          ├── layer_begin()  → record start timestamp
-          └── layer_end()    → compute stats (NaN / Inf counts), publish packet
-                │
-                ▼
-         /dev/shm/tensortrace   (POSIX shared memory)
-         RingBuffer[512] × LayerPacket   (~2.3 MB fixed)
-                │
-                ▼  poll every 50 ms
-         tensortrace  (TUI process)
-           ├── Panel 1: Model topology tree
-           ├── Panel 2: Live packet stream table
-           ├── Panel 3: Attention matrix heatmap
-           ├── Panel 4: Runtime metrics inspector
-           └── Panel 5: Anomaly ledger
-```
-
 ## Anomaly detection
 
 The producer reports what it measured; the consumer (the TUI, and every command that analyses
@@ -466,12 +494,134 @@ residuals. A spike is learned clamped to the z band, so it cannot poison the bas
 consecutive out-of-band samples are a new level, which the series then learns. `--anomaly-checks`
 selects the checks (`all`, `none`, or a list such as `absmax,sink`).
 
-## GitHub setup
+## Installing
 
 ```bash
-cd TensorTrace
-git init
-git add .
-git commit -m "init: TensorTrace — transformer telemetry TUI"
-gh repo create TensorTrace --public --source=. --push
+# the binaries, libtensortrace_hook.so, the static consumer core and ggml bridge, the headers and
+# a CMake package (lib/cmake/TensorTrace); installed binaries find the library via RUNPATH
+# $ORIGIN/../lib
+cmake --install build/release --prefix ~/.local/tensortrace
 ```
+
+A C or C++ project publishes or reads through the package:
+
+```cmake
+find_package(TensorTrace 2.0 REQUIRED)   # configure with -DCMAKE_PREFIX_PATH=<prefix>
+target_link_libraries(my_producer PRIVATE TensorTrace::tensortrace_hook)  # the C ABI (c_api.h)
+target_link_libraries(my_tool PRIVATE TensorTrace::tensortrace_core)      # reader, .ttrc, diff, exporters (C++17)
+```
+
+`TensorTrace::tensortrace_ggml` is the llama.cpp bridge (`ggml_bridge.h`): a stub unless the
+build had `TENSORTRACE_WITH_LLAMA=ON`, and then it links the llama.cpp checkout it was built
+against by absolute path. A sanitizer build's package must be linked with the same
+`-fsanitize` flags. `tests/install_consumer` is such a project: the `install_consumer` test
+installs the build tree into `build/<preset>/install-test`, builds the project against it and
+runs it and the installed binaries, on every preset.
+
+The Python package has no required dependencies; the extras add PyTorch, transformers and
+accelerate (`torch`), pyarrow (`parquet`) and pytest / ruff (`dev`):
+
+```bash
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # or: pip install -e ".[dev]"
+uv pip install --python .venv/bin/python -e ".[dev,torch,parquet]"      # install a CUDA torch first if you want one
+export TENSORTRACE_LIB=~/.local/tensortrace/lib/libtensortrace_hook.so  # e.g. an installed library
+```
+
+`docker build -t tensortrace .` builds the release preset, runs ctest and keeps the binaries in
+a runtime image whose default command is the demo (`docker run --rm -it tensortrace`). It has
+not been built on the development machine, which has no Docker.
+
+## Testing and CI
+
+| Preset | What it builds |
+|--------|----------------|
+| `debug` | CMake Debug: no optimization, assertions on |
+| `release` | CMake Release (`-O3`, `NDEBUG`): the default, used by the quick starts |
+| `asan-ubsan` | RelWithDebInfo with AddressSanitizer + UBSan; leak detection on, the first report fails the test |
+| `tsan` | RelWithDebInfo with ThreadSanitizer; the first report fails the test |
+| `llama` | `release` plus the llama.cpp bridge, built against `$LLAMA_CPP_DIR` |
+
+```bash
+cmake --preset asan-ubsan && cmake --build --preset asan-ubsan -j "$(nproc)" && ctest --preset asan-ubsan
+.venv/bin/python -m pytest tests/python -q        # against build/${TENSORTRACE_PRESET:-release}, or $TENSORTRACE_LIB
+scripts/ci_smoke.sh build/release                  # demo -> record -> list -> diff -> export -> replay in a pty
+```
+
+`ctest` runs 11 suites on every preset: the ring and its seqlock (multi-threaded bursts, laps,
+crash and takeover, corrupt-segment fuzzing), the protocol layout, session state and exports,
+anomaly detection, `.ttrc` files, diff, Perfetto, the TUI (every panel offscreen, every key, the
+binary in a pty, the whole command line), a demo smoke test, the llama.cpp bridge and the
+installed package. The pytest suite covers the ctypes binding, the PyTorch tracer (CPU, and
+CUDA when available), the Python and C++ command lines end to end, Parquet and the benchmark.
+`PROGRESS.md` logs every gate with its commands and real output: each preset with 0 compiler
+warnings and 0 sanitizer reports, and the Python suite against both the release and the
+sanitized library.
+
+## Known limitations
+
+- **Linux only.** POSIX shared memory, `flock` and `/dev/shm`; developed and tested on Ubuntu
+  24.04 under WSL2 (kernel 6.6) with GCC 13.3. Other distributions and compilers are untested.
+- **One host, one user.** There is no network transport and no authentication: any process of
+  the same user can write into a ring that user's readers open (they stay memory-safe, but the
+  numbers can be wrong). The `.ttrc` CRC detects damage, not tampering.
+- **Sampled statistics.** Every statistic, NaN / Inf counts included, comes from a fixed-stride
+  sample of at most 65,536 values per tensor (`numel` is exact), so a single non-finite value or
+  outlier between sampled positions can be missed.
+- **Attention capture needs eager attention.** SDPA and FlashAttention return no weights; deep
+  mode also caps the prompt at `--max-prompt-tokens` (default 128).
+- **Overhead is real.** Fast mode cost 5.3 % and deep mode 18.9 % on Qwen2.5-0.5B on the CPU, and
+  up to +98 % on a tiny model whose decode step takes 8 ms. The GPU figures were measured under a
+  210 MHz clock cap and say nothing about full clocks.
+- **Unverified paths.** llama.cpp with GPU offload, the Docker image and the GitHub Actions
+  workflow have not been run.
+- **Readers can lose packets.** A reader more than a ring's capacity behind drops the oldest
+  packets (counted on the status bar and in `record --json`) rather than slowing the producer;
+  raise the capacity with `TENSORTRACE_CAPACITY` (default 1024 slots, 4.6 MB).
+- **Reconstructed layout in Perfetto.** Layer start offsets are not recorded, so children are
+  laid out back to back inside their parent.
+
+## Documentation
+
+- `docs/PROTOCOL.md`: the C ABI, the shared-memory ring and its memory model, the `.ttrc` format
+  and the security model.
+- `docs/PORTFOLIO_DEMO.md`: the showcase demo step by step, and how to capture a terminal GIF
+  and a Perfetto screenshot.
+- `benchmarks/results/RESULTS.md`: the overhead results, generated from the raw JSON.
+- `PLAN.md` and `PROGRESS.md`: the upgrade plan and its log, with every verification command and
+  its output.
+
+## File map
+
+| File | Purpose |
+|------|---------|
+| `include/tensortrace/c_api.h`, `hook/hook.cpp` → `libtensortrace_hook.so` | The C ABI and the producer behind it: ring lifecycle (0600, `flock`, `posix_fallocate`, READY last), seqlock writes, statistics, timing frames, fork safety |
+| `include/tensortrace/protocol.hpp` | Wire format v2: packet, slot and header layouts (offsets asserted), the seqlock writer and reader |
+| `src/core/ring_reader.cpp` | `ShmReader`: attach and header checks, packet sanitizing, lap / drop accounting, stale, restart and close handling, session discovery |
+| `src/core/session_state.cpp`, `src/core/anomaly.cpp` | What the panels show: per-layer state, the adaptive anomaly detector |
+| `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
+| `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/list.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp`, `src/cli/export.cpp`, `src/cli/demo.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; the command table (`attach`, `list`, `record`, `replay`, `diff`, `export`, `demo`, `help`); `list` of the sessions in shared memory; `record` and `replay` of `.ttrc` files; `diff` of two recordings; `export` to Perfetto / JSONL / CSV; `demo` runs the demo producer under the TUI |
+| `src/core/diff.cpp` | Cross-run diff: alignment by (phase, token, layer), exact sketch metrics, regression gates, JSON and table reports |
+| `src/core/perfetto.cpp` | Perfetto / Chrome Trace Event export: call trees rebuilt from completion order and depth, exact-nanosecond nesting, anomaly instants, latency counters, run metadata |
+| `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
+| `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
+| `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
+| `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
+| `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring; `export-parquet` |
+| `python/tensortrace/parquet_export.py` | `export-parquet`: a recording (decoded by `tensortrace export --format jsonl`) or JSONL as a typed Parquet table |
+| `tests/test_ring.cpp` | Ring tests: seqlock reads, multi-threaded bursts, lap and drop accounting, clean close, crash + takeover (epoch / inode flip), hostile segments and live corruption fuzzing |
+| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the help overlay at every size, the binary in a pty, `record` / `replay` end to end, the command line (help, every argument error, `list` live / stale / JSON, `demo` in a pty on q / SIGTERM / SIGKILL, `demo --headless` recorded) |
+| `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
+| `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
+| `tests/test_perfetto.cpp` | Perfetto export tests: every document against Perfetto's importer rules, exact layouts, clipping and orphans, anomaly verdicts equal to a `SessionState`'s, metadata, hostile input, the memory guard |
+| `tests/test_ggml_bridge.cpp` | Bridge tests: the stub's contract, or real ggml tensors (F32 / F16 / BF16 / Q4_0 / Q8_0 / Q4_K, views, backend buffers) read back through the `ShmReader` |
+| `tests/python/` | pytest: the ctypes contract against the C++ reader, the PyTorch tracer (CPU and CUDA, RNG state, hook removal), the command lines end to end (record, diff, export, Parquet, every exit code), the benchmark |
+| `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
+| `benchmarks/bench_overhead.py`, `benchmarks/results/` | Tracer overhead benchmark: baseline vs fast vs deep (tok/s, TTFT, ITL p50 / p95 / p99, peak VRAM or RSS, exact greedy token match, `nvidia-smi` clocks and throttle reasons); the raw JSON of each configuration and the generated `RESULTS.md` |
+| `cmake/TensorTraceConfig.cmake.in`, `cmake/test_install_consumer.cmake`, `tests/install_consumer/` | The CMake package (`find_package(TensorTrace)`) and the `install_consumer` test: install into the build tree, build a project against it, run it and the installed binaries |
+| `CMakeLists.txt`, `CMakePresets.json` | The build: FTXUI v5.0.0 fetched and pinned by commit, warnings as errors on every target, the five presets |
+| `scripts/build.sh`, `scripts/run_tests.sh`, `scripts/run_demo.sh` | Build a preset (optionally with llama.cpp), run its tests, run the live demo |
+| `scripts/ci_smoke.sh` | CLI smoke test: a headless demo recorded by `tensortrace record`, `list`, `diff` of the run against itself at zero-error gates, Perfetto / JSONL / CSV exports checked against the recording, and `replay` in an 80×24 pty (`scripts/ci_smoke.sh [BUILD_DIR]`) |
+| `.github/workflows/ci.yml` | CI: the `debug`, `release`, `asan-ubsan` and `tsan` presets (build + `ctest`, the CLI smoke test on release), the `llama` preset against llama.cpp v1.2.0 built from source, `bash -n` + `ruff`, `pytest` with CPU torch and pyarrow, and the Docker image |
+| `Dockerfile` | CPU image: the build stage builds the `release` preset and runs `ctest`; the runtime stage holds the binaries, `libtensortrace_hook.so` and `run_demo.sh` |
+| `docs/PROTOCOL.md`, `docs/PORTFOLIO_DEMO.md` | The protocol specification and the showcase walkthrough |
