@@ -1017,14 +1017,14 @@ Element tab_strip(SessionState& s, const ViewState& v, int w) {
 }
 
 std::string hint_text(const SessionState& s, const ViewState& v) {
-    std::string h;
+    std::string h = v.replay ? "P play/pause \u00b7 \u2192 step \u00b7 </> speed \u00b7 r restart \u00b7 " : "";
     switch (v.focus) {
-    case Panel::Topology: h = "j/k move \u00b7 Space fold \u00b7 Enter select \u00b7 +/- all"; break;
-    case Panel::Stream: h = "j/k move \u00b7 PgUp/PgDn \u00b7 Home live \u00b7 Enter select"; break;
-    case Panel::Attention: h = "[/] token"; break;
-    case Panel::Metrics: h = "Enter in other panels selects the layer shown here"; break;
-    case Panel::Anomalies: h = "j/k move \u00b7 Enter jump to layer"; break;
-    case Panel::Flame: h = "j/k move \u00b7 s scope \u00b7 Enter select"; break;
+    case Panel::Topology: h += "j/k move \u00b7 Space fold \u00b7 Enter select \u00b7 +/- all"; break;
+    case Panel::Stream: h += "j/k move \u00b7 PgUp/PgDn \u00b7 Home live \u00b7 Enter select"; break;
+    case Panel::Attention: h += "[/] token"; break;
+    case Panel::Metrics: h += "Enter in other panels selects the layer shown here"; break;
+    case Panel::Anomalies: h += "j/k move \u00b7 Enter jump to layer"; break;
+    case Panel::Flame: h += "j/k move \u00b7 s scope \u00b7 Enter select"; break;
     }
     const AttnSelection a = resolve_attention(s, v);
     if (a.heads.size() > 1) h += " \u00b7 n/p head";
@@ -1051,13 +1051,25 @@ Element status_bar(const SessionState& s, const SourceStatus& st, int w) {
         int priority; // lower = kept longer
     };
     std::vector<Seg> segs;
-    Color sc = st.state == "attached" ? th::good : st.state == "stale" ? th::bad : th::warn;
+    const bool replay = st.mode == "replay";
+    Color sc = st.state == "attached" || st.state == "playing" ? th::good
+               : st.state == "stale" || st.state == "error"     ? th::bad
+               : st.state == "ended"                            ? th::accent
+                                                                : th::warn;
     std::string state = st.state;
     for (char& ch : state) ch = char(std::toupper(static_cast<unsigned char>(ch)));
-    segs.push_back({" \u25cf " + state + " ", sc, true, 0});
+    segs.push_back({std::string(" \u25cf ") + (replay ? "REPLAY " : "") + state + " ", sc, true, 0});
     if (!st.session.empty()) segs.push_back({display_safe(st.session) + " ", th::text, false, 1});
     if (st.producer_pid > 0) segs.push_back({"pid " + std::to_string(st.producer_pid) + " ", th::muted, false, 5});
     if (st.epoch != 0) segs.push_back({"epoch " + hex_short(st.epoch) + " ", th::faint, false, 8});
+    if (replay) {
+        segs.push_back({"\u2502 " + replay_speed_label(st.speed) + " ", th::cyan, true, 2});
+        segs.push_back({"\u2502 " + compact_count(double(st.packets_read)) + "/" + compact_count(double(st.total)) + " ",
+                        th::muted, false, 3});
+        if (st.state == "error" && !st.detail.empty()) {
+            segs.push_back({"\u2502 " + display_safe(st.detail) + " ", th::bad, true, 1});
+        }
+    }
     if (s.has_meta() && !s.manifest().model_id.empty()) {
         std::string m = "\u2502 " + display_safe(s.manifest().model_id);
         if (!s.manifest().dtype.empty()) m += " " + display_safe(s.manifest().dtype);
@@ -1067,9 +1079,11 @@ Element status_bar(const SessionState& s, const SourceStatus& st, int w) {
         segs.push_back({"\u2502 tok " + std::to_string(s.latest_token()) + " ", th::text, false, 2});
     }
     segs.push_back({"\u2502 " + compact_count(st.rate_hz) + " pkt/s ", th::cyan, false, 2});
-    segs.push_back({"\u2502 read " + compact_count(double(st.packets_read)) + " ", th::muted, false, 4});
-    segs.push_back({"drop " + grouped(st.dropped) + " ", st.dropped ? th::warn : th::muted, st.dropped != 0, 1});
-    segs.push_back({"corrupt " + grouped(st.corrupt) + " ", st.corrupt ? th::bad : th::muted, st.corrupt != 0, 1});
+    if (!replay) {
+        segs.push_back({"\u2502 read " + compact_count(double(st.packets_read)) + " ", th::muted, false, 4});
+        segs.push_back({"drop " + grouped(st.dropped) + " ", st.dropped ? th::warn : th::muted, st.dropped != 0, 1});
+        segs.push_back({"corrupt " + grouped(st.corrupt) + " ", st.corrupt ? th::bad : th::muted, st.corrupt != 0, 1});
+    }
     if (st.sanitized) segs.push_back({"fixed " + grouped(st.sanitized) + " ", th::warn, false, 6});
     if (st.jsonl) segs.push_back({"\u2502 \u25cf JSONL ", th::accent, true, 1});
     if (st.csv) segs.push_back({"\u2502 \u25cf CSV ", th::accent, true, 1});
@@ -1100,23 +1114,43 @@ Element status_bar(const SessionState& s, const SourceStatus& st, int w) {
     return hbox(std::move(out)) | bgcolor(Color::RGB(12, 16, 26)) | size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, 1);
 }
 
-Element help_overlay(int w, int h) {
+Element help_overlay(int w, int h, bool replay) {
+    const std::vector<KeyBinding> keys = key_bindings(replay);
     const int bw = std::min(w - 2, 92);
-    const int bh = std::min(h - 2, int(key_bindings().size()) + 4);
+    const int bh = std::min(h - 2, int(keys.size()) + 4);
     Elements rows;
     rows.push_back(t(" Every key TensorTrace reacts to (Esc or ? closes)", th::muted));
     const int kw = 22, ww = 26;
-    for (const KeyBinding& k : key_bindings()) {
+    for (const KeyBinding& k : keys) {
         rows.push_back(hbox({t(" " + cell(k.keys, kw), th::cyan) | bold, t(cell(k.action, std::max(0, bw - kw - ww - 4)), th::text),
                              t(cell_right(k.where, ww), th::faint)}));
     }
-    while (int(rows.size()) > std::max(0, bh - 2)) rows.pop_back();
+    const int fit = std::max(0, bh - 2); // inside the border
+    if (int(rows.size()) > fit && fit >= 2) {
+        const size_t hidden = rows.size() - size_t(fit - 1);
+        rows.resize(size_t(fit - 1));
+        rows.push_back(t(" \u2026 " + std::to_string(hidden) + " more: enlarge the terminal", th::faint));
+    }
+    while (int(rows.size()) > fit) rows.pop_back();
     return window(hbox({text(" "), text("HELP") | bold | color(th::title_focus), text(" ")}), vbox(std::move(rows))) |
            color(th::border_focus) | bgcolor(Color::RGB(10, 14, 24)) | size(WIDTH, EQUAL, std::max(bw, 2)) |
            size(HEIGHT, EQUAL, std::max(bh, 2)) | clear_under;
 }
 
 } // namespace
+
+// "x1", "x4", "x1/8", "x1.5"; "max" for 0 (as fast as possible).
+std::string replay_speed_label(double speed) {
+    if (!(speed > 0)) return "\u00d7max";
+    char buf[32];
+    const double inv = 1.0 / speed;
+    if (speed < 1.0 && std::fabs(inv - std::round(inv)) < 1e-9) {
+        std::snprintf(buf, sizeof buf, "\u00d71/%.0f", inv);
+    } else {
+        std::snprintf(buf, sizeof buf, "\u00d7%g", speed);
+    }
+    return buf;
+}
 
 // ---- public API ------------------------------------------------------------------------------
 std::string_view panel_title(Panel p) noexcept {
@@ -1137,12 +1171,14 @@ SessionLimits view_limits() noexcept {
     return l;
 }
 
-SessionLimits live_limits(const TuiOptions& o) noexcept {
+SessionLimits view_limits(const AnomalyConfig& anomaly, size_t drift_window) noexcept {
     SessionLimits l = view_limits();
-    l.anomaly = o.anomaly;
-    l.window_tokens = o.drift_window;
+    l.anomaly = anomaly;
+    l.window_tokens = drift_window;
     return l;
 }
+
+SessionLimits live_limits(const TuiOptions& o) noexcept { return view_limits(o.anomaly, o.drift_window); }
 
 LayoutMode layout_mode(int width, int height) noexcept {
     if (width < kMinWidth || height < kMinHeight) return LayoutMode::TooSmall;
@@ -1345,7 +1381,7 @@ Element render_dashboard(SessionState& s, ViewState& v, const SourceStatus& st, 
     }
     Element page = vbox({body, hint_line(s, v, st, w), status_bar(s, st, w)}) | bgcolor(th::bg) |
                    size(WIDTH, EQUAL, w) | size(HEIGHT, EQUAL, h);
-    if (v.help) page = dbox({page, help_overlay(w, h) | center});
+    if (v.help) page = dbox({page, help_overlay(w, h, v.replay) | center});
     return page;
 }
 

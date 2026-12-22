@@ -1,11 +1,12 @@
 // Exporters and their building blocks: thread-safe enum names (L4), RFC 8259 JSON writing
 // with NaN/Inf -> null (M7), the JSONL / CSV packet formats with a run-manifest header
-// (S3-7), and private, symlink-safe output files (L5).
+// (S3-7), private, symlink-safe output files (L5) and the .ttrc record / replay files (P3.2).
 #pragma once
 
 #include "tensortrace/protocol.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -91,6 +92,10 @@ struct RunManifest {
 // Other packet types are ignored.
 void manifest_merge_session_meta(RunManifest& m, const PacketPayload& meta);
 std::string manifest_to_json(const RunManifest& m); // one object; empty strings -> null
+// The inverse of manifest_to_json(): fills `m` from a manifest object. Unknown members are
+// ignored and null means "not set". Returns false and leaves `m` unchanged when `json` is not
+// a valid object or a known member has the wrong type.
+bool manifest_from_json(std::string_view json, RunManifest& m);
 
 // ---------------------------------------------------------------------------------------
 // Packet formats (documented in docs/PROTOCOL.md).
@@ -153,6 +158,101 @@ private:
     std::string buf_;
     std::string error_;
     uint64_t written_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------
+// .ttrc record / replay files (P3.2, S3-7). All integers little-endian:
+//   header  "TTRCFIL1" | u32 file_version (1) | u32 payload_size (sizeof(PacketPayload)) |
+//           u32 meta_json_len | u32 flags (0) | meta_json_len bytes: the run manifest as one
+//           UTF-8 JSON object (manifest_to_json)
+//   record  u32 record_len (== payload_size) | u32 crc32_ieee(payload) | payload bytes
+// A reader rejects a wrong magic, version, payload size, unknown flags or an invalid
+// manifest; it stops at the first truncated record, wrong length or checksum mismatch, and
+// sanitizes every packet it returns exactly like the shared-memory reader (M1).
+// ---------------------------------------------------------------------------------------
+inline constexpr char kTtrcMagic[8] = {'T', 'T', 'R', 'C', 'F', 'I', 'L', '1'};
+inline constexpr uint32_t kTtrcVersion = 1;
+inline constexpr size_t kTtrcHeaderBytes = 24;                // before the manifest
+inline constexpr uint32_t kTtrcMaxManifestBytes = 1u << 20;   // 1 MiB
+inline constexpr size_t kTtrcRecordHeaderBytes = 8;           // record_len + crc32
+inline constexpr size_t kTtrcRecordBytes = kTtrcRecordHeaderBytes + sizeof(PacketPayload);
+
+// CRC-32/IEEE 802.3 (reflected polynomial 0xEDB88320; zlib's crc32). Incremental: pass the
+// previous result as `crc` to continue. crc32_ieee("123456789", 9) == 0xCBF43926.
+uint32_t crc32_ieee(const void* data, size_t n, uint32_t crc = 0) noexcept;
+
+class TtrcWriter {
+public:
+    TtrcWriter() = default;
+    // Takes ownership of `fd` (e.g. from open_export_file) and writes the header with the
+    // manifest. Returns false with error() set (the fd is closed).
+    bool open(int fd, const RunManifest& m);
+    bool write(const PacketPayload& p); // one record; false once any write failed
+    bool close();                       // flush + close(2); true when every byte was written
+    bool is_open() const noexcept { return out_.is_open(); }
+    bool ok() const noexcept { return error_.empty() && out_.ok(); }
+    const std::string& error() const noexcept { return error_.empty() ? out_.error() : error_; }
+    uint64_t records() const noexcept { return records_; }
+    uint64_t bytes() const noexcept { return out_.bytes_written(); }
+
+private:
+    FileWriter out_;
+    std::string error_;
+    uint64_t records_ = 0;
+};
+
+enum class TtrcStatus : uint8_t {
+    Ok,        // *p holds the next packet
+    End,       // the file ended after a whole record
+    Truncated, // the file ends inside a record
+    BadLength, // record_len != payload_size: the framing is lost
+    BadCrc,    // the payload does not match its checksum
+    IoError,   // read(2) failed, or no file is open
+};
+const char* ttrc_status_str(TtrcStatus s) noexcept; // "ok", "end", "truncated", ...
+
+class TtrcReader {
+public:
+    TtrcReader() = default;
+    ~TtrcReader();
+    TtrcReader(const TtrcReader&) = delete;
+    TtrcReader& operator=(const TtrcReader&) = delete;
+
+    // Opens a regular file and validates the header and manifest. Returns false with error()
+    // set ("<path>: not a .ttrc file (bad magic)", ...).
+    bool open(const std::string& path);
+    // The next record. Records of unknown packet types (a newer producer) are skipped and
+    // counted. After End or an error every later call returns the same status; error() then
+    // says where ("record 7 at byte 31272: CRC-32 mismatch ...").
+    TtrcStatus next(PacketPayload& p);
+    void close() noexcept;
+
+    const std::string& path() const noexcept { return path_; }
+    const RunManifest& manifest() const noexcept { return manifest_; }
+    const std::string& manifest_json() const noexcept { return manifest_json_; }
+    const std::string& error() const noexcept { return error_; }
+    TtrcStatus status() const noexcept { return status_; } // of the last next()
+    uint64_t records() const noexcept { return records_; }     // returned by next()
+    uint64_t skipped() const noexcept { return skipped_; }     // unknown packet types
+    uint64_t sanitized() const noexcept { return sanitized_; } // returned after clamping (M1)
+    uint64_t offset() const noexcept { return offset_; }       // byte offset of the next record
+    uint64_t data_offset() const noexcept { return data_offset_; } // first record
+    uint64_t file_size() const noexcept { return file_size_; }
+    // Whole records the file holds by its size (what a full replay returns when it is intact).
+    uint64_t expected_records() const noexcept;
+
+private:
+    TtrcStatus fail(TtrcStatus s, std::string msg);
+    std::FILE* f_ = nullptr;
+    std::string path_;
+    RunManifest manifest_;
+    std::string manifest_json_;
+    std::string error_;
+    TtrcStatus status_ = TtrcStatus::IoError;
+    uint64_t records_ = 0, skipped_ = 0, sanitized_ = 0;
+    uint64_t index_ = 0; // records seen, including skipped ones
+    uint64_t offset_ = 0, data_offset_ = 0, file_size_ = 0;
+    std::vector<unsigned char> buf_;
 };
 
 } // namespace tt

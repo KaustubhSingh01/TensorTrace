@@ -125,6 +125,34 @@ prompt's token ids, not the prompt text. Exit codes: 0 done, 1 the model failed 
 tracing failed, 2 bad arguments, 130 / 143 / 129 after SIGINT / SIGTERM / SIGHUP; hooks are
 removed and the ring is closed on each of these paths.
 
+### Recording and replaying a session
+
+`tensortrace record` copies every packet of a live session into a `.ttrc` file (created 0600,
+never through a symlink); `tensortrace replay` plays it back into the same six panels:
+
+```bash
+# record the newest live session (or --session NAME) until its producer closes it, or Ctrl+C
+./build/release/bin/tensortrace record -o run.ttrc
+
+# replay at the recorded pace; --speed 0 plays as fast as possible, --paused starts paused
+./build/release/bin/tensortrace replay run.ttrc
+```
+
+A `.ttrc` file is a 24-byte header (`TTRCFIL1`, format version, packet size, manifest length,
+flags), the run manifest as JSON (model, backend, dtype, device, host, session, seed, ...),
+then one record per packet: its length, its CRC-32 and the 4456-byte packet. The reader refuses
+a wrong magic, version, packet size, flags or manifest, and stops at the first truncated record
+or checksum mismatch: the replay shows everything before it and names the damaged record.
+Idle gaps longer than a second are shortened to one second, and the anomaly detector judges the
+replay again with the same options as the live TUI.
+
+`record` stops when the producer closes its session, dies or restarts, after `--duration` or
+`--max-packets`, or on Ctrl+C / SIGTERM / SIGHUP, and always ends the file on a whole record;
+`--json` prints a summary (packets, bytes, dropped, corrupt, why it stopped). It exits 0 once
+the recording is written (also after Ctrl+C), 1 when the file cannot be written, 2 for bad
+arguments. `replay` exits like the live TUI (0 after `q`, 128 + the signal number), 1 when the
+file cannot be read or there is no terminal, 2 for bad arguments.
+
 ## TUI controls
 
 Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
@@ -151,6 +179,12 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 | `Enter` | lists | Select the layer or packet (A / B while comparing) |
 | `Space` | topology | Fold / unfold the node under the cursor |
 | `+` / `-` | topology | Unfold / fold every node |
+| `P` | replay | Play / pause (after the end: play again) |
+| `Right` | replay | Pause and play the next token |
+| `<` / `>` | replay | Slower / faster: ×1/64 .. ×64, then as fast as possible |
+| `r` | replay | Restart from the first record |
+
+The replay keys are bound only in `tensortrace replay`, where its `?` help lists them first.
 
 ## File map
 
@@ -159,9 +193,11 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
 | `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
 | `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
-| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files |
+| `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
-| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty |
+| `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end |
+| `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
 | `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |

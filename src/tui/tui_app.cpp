@@ -1,16 +1,17 @@
-// Input handling and the live TUI loop (see include/tensortrace/tui.hpp).
+// Input handling, the live TUI and the .ttrc replay (see include/tensortrace/tui.hpp).
 //
-// Threads in run_live():
+// Threads in run_live() and run_replay() (both run run_screen()):
 //   main    FTXUI loop: renders (under the state mutex) and handles keys.
-//   poller  ShmReader::poll -> SessionState::ingest (+ exports) under the state mutex.
+//   worker  live: ShmReader::poll -> SessionState::ingest (+ exports) under the state mutex;
+//           replay: TtrcReader::next -> the same, paced by the recorded timestamps.
 //   waker   posts Event::Custom at most refresh_hz times per second while data changes (and
 //           twice a second otherwise), so every panel redraws at ~25 Hz without busy-looping.
 //
 // Shutdown (q, SIGINT, SIGTERM, SIGHUP): the signal handler only stores the signal number in a
 // lock-free std::atomic<sig_atomic_t>; it never calls FTXUI or anything else. The main loop sees
 // the flag (FTXUI wakes it at least every ~15 ms), joins the waker so no thread posts to the
-// screen any more, then asks FTXUI to exit; FTXUI restores the terminal before run_live()
-// stops the poller, flushes and closes the exports and returns.
+// screen any more, then asks FTXUI to exit; FTXUI restores the terminal before the worker is
+// stopped and the exports are flushed and closed.
 #include "tensortrace/exporters.hpp"
 #include "tensortrace/reader.hpp"
 #include "tensortrace/tui.hpp"
@@ -34,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -74,6 +76,39 @@ const std::vector<KeyBinding>& key_bindings() {
         {"+ / -", "unfold / fold every node", "topology"},
     };
     return kBindings;
+}
+
+const std::vector<KeyBinding>& replay_key_bindings() {
+    static const std::vector<KeyBinding> kReplay = {
+        {"P", "play / pause (after the end: play again)", "replay"},
+        {"Right", "pause and play the next token", "replay"},
+        {"< / >", "slower / faster: x1/64 .. x64, max", "replay"},
+        {"r", "restart from the first record", "replay"},
+    };
+    return kReplay;
+}
+
+std::vector<KeyBinding> key_bindings(bool replay) {
+    std::vector<KeyBinding> keys;
+    if (replay) keys = replay_key_bindings();
+    keys.insert(keys.end(), key_bindings().begin(), key_bindings().end());
+    return keys;
+}
+
+double replay_speed_step(double speed, int dir) noexcept {
+    constexpr double kSlowest = 1.0 / 64, kFastest = 64;
+    if (!(speed > 0)) return dir < 0 ? kFastest : 0.0; // from "as fast as possible"
+    if (dir > 0) {
+        double v = kSlowest;
+        while (v <= speed * (1 + 1e-9)) v *= 2;
+        return v > kFastest ? 0.0 : v;
+    }
+    if (dir < 0) {
+        double v = kFastest;
+        while (v >= speed * (1 - 1e-9)) v /= 2;
+        return std::max(v, kSlowest);
+    }
+    return speed;
 }
 
 namespace {
@@ -374,6 +409,18 @@ bool handle_event(const Event& e, SessionState& s, ViewState& v, Action* action)
         *action = Action::ToggleCsv;
         return true;
     }
+    if (v.replay) { // bound only during a replay: live, these keys do nothing and are not listed
+        const Action r = is_char(e, 'P')          ? Action::PlayPause
+                         : e == Event::ArrowRight ? Action::StepToken
+                         : is_char(e, '<')        ? Action::Slower
+                         : is_char(e, '>')        ? Action::Faster
+                         : is_char(e, 'r')        ? Action::Restart
+                                                  : Action::None;
+        if (r != Action::None) {
+            *action = r;
+            return true;
+        }
+    }
     if (is_char(e, 'n') || is_char(e, 'p')) {
         cycle_head(s, v, is_char(e, 'n') ? 1 : -1);
         return true;
@@ -401,7 +448,7 @@ bool handle_event(const Event& e, SessionState& s, ViewState& v, Action* action)
     return false;
 }
 
-// ---- live TUI -----------------------------------------------------------------------------
+// ---- live and replay TUI ---------------------------------------------------------------------
 namespace {
 
 uint64_t realtime_ns() {
@@ -425,8 +472,9 @@ struct Live {
     Export jsonl, csv;
     std::string export_dir; // created on the first export
     std::vector<std::string> finished; // "JSONL: path (n packets)" lines for the exit summary
+    std::optional<RunManifest> file_manifest; // replay: the recording's manifest heads the exports
 
-    std::atomic<bool> stop_poller{false};
+    std::atomic<bool> stop_worker{false};
     std::atomic<bool> stop_waker{false};
     std::atomic<bool> dirty{true};
 };
@@ -462,7 +510,7 @@ void toggle_export(Live& L, bool jsonl, const std::string& dir_option) {
             x.path = path;
             x.packets = 0;
             if (jsonl) {
-                RunManifest m = L.state.manifest();
+                RunManifest m = L.file_manifest ? *L.file_manifest : L.state.manifest();
                 if (m.session.empty()) m.session = L.status.session;
                 x.writer.write_line(jsonl_header_line(m, realtime_ns()));
             } else {
@@ -476,32 +524,37 @@ void toggle_export(Live& L, bool jsonl, const std::string& dir_option) {
     L.status.csv = L.csv.writer.is_open();
 }
 
+// Feeds packets to the panels and to the open exports. The caller holds L.mu.
+void ingest_locked(Live& L, const std::vector<PacketPayload>& batch, uint64_t now) {
+    for (const PacketPayload& p : batch) {
+        L.state.ingest(p, now);
+        if (L.jsonl.writer.is_open()) {
+            L.jsonl.writer.write_line(packet_to_json(p));
+            ++L.jsonl.packets;
+        }
+        if (L.csv.writer.is_open()) {
+            L.csv.writer.write(packet_to_csv(p));
+            ++L.csv.packets;
+        }
+    }
+    if (L.jsonl.writer.is_open() && !L.jsonl.writer.ok()) close_export(L, L.jsonl, "JSONL");
+    if (L.csv.writer.is_open() && !L.csv.writer.ok()) close_export(L, L.csv, "CSV");
+    L.status.jsonl = L.jsonl.writer.is_open();
+    L.status.csv = L.csv.writer.is_open();
+}
+
 void poll_loop(Live& L, ShmReader& reader) {
     std::vector<PacketPayload> batch;
     batch.reserve(4096);
     std::string last_state, last_detail;
-    while (!L.stop_poller.load(std::memory_order_relaxed)) {
+    while (!L.stop_worker.load(std::memory_order_relaxed)) {
         batch.clear();
         const size_t n = reader.poll(batch, 4096);
         const uint64_t now = monotonic_ns();
         bool changed = n > 0;
         {
             std::lock_guard<std::mutex> lk(L.mu);
-            for (const PacketPayload& p : batch) {
-                L.state.ingest(p, now);
-                if (L.jsonl.writer.is_open()) {
-                    L.jsonl.writer.write_line(packet_to_json(p));
-                    ++L.jsonl.packets;
-                }
-                if (L.csv.writer.is_open()) {
-                    L.csv.writer.write(packet_to_csv(p));
-                    ++L.csv.packets;
-                }
-            }
-            if (L.jsonl.writer.is_open() && !L.jsonl.writer.ok()) close_export(L, L.jsonl, "JSONL");
-            if (L.csv.writer.is_open() && !L.csv.writer.ok()) close_export(L, L.csv, "CSV");
-            L.status.jsonl = L.jsonl.writer.is_open();
-            L.status.csv = L.csv.writer.is_open();
+            ingest_locked(L, batch, now);
             SourceStatus& st = L.status;
             st.state = reader_state_str(reader.state());
             st.session = reader.session_name();
@@ -583,22 +636,12 @@ template <typename F> std::thread spawn_blocked(F&& f) {
     return t;
 }
 
-} // namespace
-
-int run_live(const TuiOptions& o) {
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        std::fprintf(stderr, "tensortrace: the TUI needs a terminal (stdin and stdout must be a TTY)\n");
-        return 1;
-    }
-    const double hz = std::clamp(o.refresh_hz, 1.0, 60.0);
-    ReaderOptions ro;
-    ro.name = o.session;
-    ro.from_tail = o.from_tail;
-    ShmReader reader(ro);
-    Live L(live_limits(o));
-    L.status.session = o.session;
-    g_signal.store(0);
-
+// The FTXUI loop of run_live() and run_replay(): renders L at up to `hz`, routes keys through
+// handle_event() (Quit ends the loop, other actions go to on_action under L.mu) and runs
+// `worker` on its own thread, with the stop signals blocked, until L.stop_worker. Returns once
+// the terminal is restored and the worker has stopped. Our handlers stay installed, so a second
+// Ctrl+C during the caller's cleanup is not fatal; finish_signals() restores the defaults.
+template <typename OnAction, typename Worker> void run_screen(Live& L, double hz, OnAction on_action, Worker worker) {
     auto screen = ScreenInteractive::Fullscreen();
     screen.TrackMouse(false); // no mouse support: keep the terminal's own text selection
     bool quit = false;
@@ -614,13 +657,12 @@ int run_live(const TuiOptions& o) {
         Action a = Action::None;
         std::lock_guard<std::mutex> lk(L.mu);
         const bool handled = handle_event(e, L.state, L.view, &a);
-        if (a == Action::ToggleJsonl) toggle_export(L, true, o.export_dir);
-        if (a == Action::ToggleCsv) toggle_export(L, false, o.export_dir);
         if (a == Action::Quit) quit = true;
+        else if (a != Action::None) on_action(a);
         return handled;
     });
 
-    std::thread poller = spawn_blocked([&] { poll_loop(L, reader); });
+    std::thread work = spawn_blocked(worker);
     std::thread waker;
     const sigset_t stop_set = stop_signal_set();
     sigset_t old_mask;
@@ -651,27 +693,324 @@ int run_live(const TuiOptions& o) {
     install_handlers();
     pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
 
-    L.stop_poller.store(true);
-    poller.join();
-    std::vector<std::string> lines;
-    {
-        std::lock_guard<std::mutex> lk(L.mu);
-        close_export(L, L.jsonl, "JSONL");
-        close_export(L, L.csv, "CSV");
-        lines = L.finished;
-        const ReaderStats& rs = reader.stats();
-        std::fprintf(stderr, "tensortrace: %s: %llu packets read, %llu dropped, %llu corrupt\n",
-                     reader.session_name().empty() ? "no session" : display_safe(reader.session_name()).c_str(),
-                     (unsigned long long)rs.packets_read, (unsigned long long)rs.dropped_packets,
-                     (unsigned long long)rs.corrupt_packets);
-    }
-    for (const std::string& l : lines) std::fprintf(stderr, "tensortrace: export %s\n", display_safe(l).c_str());
-    reader.detach();
+    L.stop_worker.store(true);
+    work.join();
+}
 
+// Restores the default dispositions. Returns the exit code: 128 + the stop signal, else 0.
+int finish_signals() {
     for (const int sig : kStopSignals) signal(sig, SIG_DFL);
     signal(SIGTSTP, SIG_DFL);
     const int sig = g_signal.load();
     return sig != 0 ? 128 + sig : 0;
+}
+
+std::vector<std::string> close_exports(Live& L) {
+    std::lock_guard<std::mutex> lk(L.mu);
+    close_export(L, L.jsonl, "JSONL");
+    close_export(L, L.csv, "CSV");
+    return L.finished;
+}
+
+// ---- replay ----------------------------------------------------------------------------------
+// Playback controls: written by the key handler, read by the player, both under Live::mu.
+struct ReplayControl {
+    bool paused = false;
+    bool step = false;    // play the next token, then pause
+    bool restart = false; // reopen the file and start over
+    double speed = 1.0;   // 0 = as fast as possible
+    uint64_t generation = 0; // bumped on every change: the player re-anchors its clock
+};
+
+struct Replay {
+    std::string path;
+    ReplayControl ctl;
+    // Written by the player under Live::mu.
+    bool at_end = false;
+    TtrcStatus end_status = TtrcStatus::Ok; // End: the whole file was played
+    std::string error;                      // why the replay stopped early
+    uint64_t delivered = 0;                 // packets shown since the last (re)start
+};
+
+constexpr size_t kReplayChunk = 2048;          // packets per lock: rendering stays smooth at any speed
+constexpr uint64_t kReplayIdleNs = 5'000'000; // longest sleep of the player
+
+// A fresh view on restart (the packet ids it pointed to are gone), keeping the layout.
+void reset_view(ViewState& v) {
+    ViewState fresh;
+    fresh.focus = v.focus;
+    fresh.zoom = v.zoom;
+    fresh.help = v.help;
+    fresh.replay = v.replay;
+    fresh.flame_scope = v.flame_scope;
+    fresh.page_rows = v.page_rows;
+    v = std::move(fresh);
+}
+
+std::string base_name(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// A replay key (the caller holds L.mu).
+void replay_action(Live& L, Replay& R, const std::string& export_dir, Action a) {
+    ReplayControl& c = R.ctl;
+    switch (a) {
+    case Action::ToggleJsonl: toggle_export(L, true, export_dir); return;
+    case Action::ToggleCsv: toggle_export(L, false, export_dir); return;
+    case Action::PlayPause:
+        if (R.at_end && R.end_status == TtrcStatus::End) {
+            c.restart = true;
+            c.paused = false;
+            flash(L.view, "playing again from the first record");
+        } else if (R.at_end) {
+            flash(L.view, "the file is damaged here: r plays it again up to this point");
+            return;
+        } else {
+            c.paused = !c.paused;
+            flash(L.view, c.paused ? "paused" : "playing");
+        }
+        break;
+    case Action::StepToken:
+        if (R.at_end) {
+            flash(L.view, "the replay has ended: r restarts");
+            return;
+        }
+        c.paused = true;
+        c.step = true;
+        break;
+    case Action::Slower:
+    case Action::Faster:
+        c.speed = replay_speed_step(c.speed, a == Action::Faster ? 1 : -1);
+        L.status.speed = c.speed;
+        flash(L.view, "speed " + replay_speed_label(c.speed));
+        break;
+    case Action::Restart:
+        c.restart = true;
+        flash(L.view, "restarted from the first record");
+        break;
+    default: return;
+    }
+    ++c.generation;
+    L.dirty.store(true, std::memory_order_relaxed);
+}
+
+// The replay's worker: reads the file ahead of the clock and feeds the panels at the recorded
+// pace (t_mono_ns deltas divided by the speed, idle gaps shortened to kReplayMaxGapNs), as fast
+// as possible at speed 0, or one token per step while paused.
+void play_loop(Live& L, Replay& R, TtrcReader& f) {
+    std::vector<PacketPayload> batch;
+    batch.reserve(kReplayChunk);
+    PacketPayload next{};
+    bool have_next = false, at_end = false;
+    TtrcStatus end_status = TtrcStatus::Ok;
+    // eff: the recorded time of `next` with long gaps shortened; anchor_*: the wall-clock time at
+    // which the packet with recorded time anchor_eff was due.
+    uint64_t prev_t = 0, eff = 0, anchor_wall = 0, anchor_eff = 0;
+    bool have_prev = false, anchored = false;
+    uint64_t seen_generation = UINT64_MAX;
+    bool stepping = false, step_started = false;
+    uint64_t step_token = 0;
+    std::string last_state;
+
+    const auto fetch = [&] {
+        if (have_next) return true;
+        if (at_end) return false;
+        const TtrcStatus s = f.next(next);
+        if (s != TtrcStatus::Ok) {
+            at_end = true;
+            end_status = s;
+            return false;
+        }
+        if (have_prev) eff += std::min(next.t_mono_ns > prev_t ? next.t_mono_ns - prev_t : uint64_t{0}, kReplayMaxGapNs);
+        prev_t = next.t_mono_ns;
+        have_prev = have_next = true;
+        return true;
+    };
+
+    while (!L.stop_worker.load(std::memory_order_relaxed)) {
+        bool paused = false, restart = false;
+        double speed = 1.0;
+        {
+            std::lock_guard<std::mutex> lk(L.mu);
+            ReplayControl& c = R.ctl;
+            paused = c.paused;
+            speed = c.speed;
+            restart = std::exchange(c.restart, false);
+            if (std::exchange(c.step, false)) {
+                stepping = true;
+                step_started = false;
+            }
+            if (c.generation != seen_generation) {
+                seen_generation = c.generation;
+                anchored = false; // resumed, stepped or changed speed: the next packet is due now
+            }
+        }
+        if (restart) {
+            const bool reopened = f.open(R.path);
+            have_next = have_prev = anchored = false;
+            eff = 0;
+            at_end = !reopened;
+            end_status = reopened ? TtrcStatus::Ok : TtrcStatus::IoError;
+            std::lock_guard<std::mutex> lk(L.mu);
+            close_export(L, L.jsonl, "JSONL"); // a second pass would repeat its packets
+            close_export(L, L.csv, "CSV");
+            L.status.jsonl = L.status.csv = false;
+            L.state.reset();
+            reset_view(L.view);
+            R.delivered = 0;
+        }
+        batch.clear();
+        uint64_t wait_ns = kReplayIdleNs;
+        bool step_done = false;
+        if (stepping || !paused) {
+            const uint64_t now = monotonic_ns();
+            while (batch.size() < kReplayChunk && fetch()) {
+                if (stepping) {
+                    // One token: up to and including its TOKEN_BOUNDARY, or until the token
+                    // index changes (producers without boundaries).
+                    if (next.packet_type != TTRC_PKT_SESSION_META) {
+                        if (!step_started) {
+                            step_started = true;
+                            step_token = next.token_index;
+                        } else if (next.token_index != step_token) {
+                            step_done = true;
+                            break;
+                        }
+                    }
+                    batch.push_back(next);
+                    have_next = false;
+                    if (batch.back().packet_type == TTRC_PKT_TOKEN_BOUNDARY) {
+                        step_done = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (speed > 0) {
+                    if (!anchored) {
+                        anchored = true;
+                        anchor_wall = now;
+                        anchor_eff = eff;
+                    }
+                    const uint64_t due = anchor_wall + uint64_t(double(eff - anchor_eff) / speed);
+                    if (due > now) {
+                        wait_ns = std::min(due - now, kReplayIdleNs);
+                        break;
+                    }
+                }
+                batch.push_back(next);
+                have_next = false;
+            }
+            if (stepping && at_end) step_done = true;
+        }
+        bool changed = !batch.empty();
+        {
+            std::lock_guard<std::mutex> lk(L.mu);
+            if (!batch.empty()) ingest_locked(L, batch, monotonic_ns());
+            R.delivered += batch.size();
+            if (step_done) {
+                stepping = false;
+                R.ctl.paused = true;
+            }
+            R.at_end = at_end;
+            R.end_status = end_status;
+            R.error = at_end && end_status != TtrcStatus::End ? f.error() : std::string();
+            SourceStatus& st = L.status;
+            st.state = at_end      ? (end_status == TtrcStatus::End ? "ended" : "error")
+                       : stepping  ? "stepping"
+                       : R.ctl.paused ? "paused"
+                                      : "playing";
+            st.detail = R.error;
+            st.packets_read = R.delivered;
+            st.sanitized = f.sanitized();
+            st.total = f.expected_records();
+            st.speed = R.ctl.speed;
+            if (st.state != last_state) changed = true;
+            last_state = st.state;
+        }
+        if (changed) L.dirty.store(true, std::memory_order_relaxed);
+        if (batch.size() == kReplayChunk) continue; // more may be due already
+        const timespec pause{0, long(wait_ns)};
+        nanosleep(&pause, nullptr);
+    }
+}
+
+} // namespace
+
+int run_live(const TuiOptions& o) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        std::fprintf(stderr, "tensortrace: the TUI needs a terminal (stdin and stdout must be a TTY)\n");
+        return 1;
+    }
+    const double hz = std::clamp(o.refresh_hz, 1.0, 60.0);
+    ReaderOptions ro;
+    ro.name = o.session;
+    ro.from_tail = o.from_tail;
+    ShmReader reader(ro);
+    Live L(live_limits(o));
+    L.status.session = o.session;
+    g_signal.store(0);
+
+    run_screen(
+        L, hz,
+        [&](Action a) {
+            if (a == Action::ToggleJsonl) toggle_export(L, true, o.export_dir);
+            if (a == Action::ToggleCsv) toggle_export(L, false, o.export_dir);
+        },
+        [&] { poll_loop(L, reader); });
+
+    const std::vector<std::string> lines = close_exports(L);
+    const ReaderStats& rs = reader.stats();
+    std::fprintf(stderr, "tensortrace: %s: %llu packets read, %llu dropped, %llu corrupt\n",
+                 reader.session_name().empty() ? "no session" : display_safe(reader.session_name()).c_str(),
+                 (unsigned long long)rs.packets_read, (unsigned long long)rs.dropped_packets,
+                 (unsigned long long)rs.corrupt_packets);
+    for (const std::string& l : lines) std::fprintf(stderr, "tensortrace: export %s\n", display_safe(l).c_str());
+    reader.detach();
+    return finish_signals();
+}
+
+int run_replay(const ReplayOptions& o) {
+    TtrcReader f;
+    if (!f.open(o.path)) {
+        std::fprintf(stderr, "tensortrace replay: %s\n", display_safe(f.error()).c_str());
+        return 1;
+    }
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        std::fprintf(stderr, "tensortrace: the TUI needs a terminal (stdin and stdout must be a TTY)\n");
+        return 1;
+    }
+    const double hz = std::clamp(o.refresh_hz, 1.0, 60.0);
+    Live L(view_limits(o.anomaly, o.drift_window));
+    Replay R;
+    R.path = o.path;
+    R.ctl.paused = o.paused;
+    R.ctl.speed = o.speed;
+    L.view.replay = true;
+    L.file_manifest = f.manifest();
+    SourceStatus& st = L.status;
+    st.mode = "replay";
+    st.state = o.paused ? "paused" : "playing";
+    st.session = base_name(o.path);
+    st.speed = o.speed;
+    st.total = f.expected_records();
+    g_signal.store(0);
+
+    run_screen(
+        L, hz, [&](Action a) { replay_action(L, R, o.export_dir, a); }, [&] { play_loop(L, R, f); });
+
+    const std::vector<std::string> lines = close_exports(L);
+    const bool complete = R.at_end && R.end_status == TtrcStatus::End;
+    std::fprintf(stderr, "tensortrace: replay of %s: %llu of %llu packets%s\n", display_safe(o.path).c_str(),
+                 (unsigned long long)R.delivered, (unsigned long long)f.expected_records(),
+                 complete ? " (complete)" : "");
+    if (!R.error.empty()) std::fprintf(stderr, "tensortrace: replay stopped early: %s\n", display_safe(R.error).c_str());
+    if (f.skipped() > 0) {
+        std::fprintf(stderr, "tensortrace: %llu records of unknown packet types were skipped\n",
+                     (unsigned long long)f.skipped());
+    }
+    for (const std::string& l : lines) std::fprintf(stderr, "tensortrace: export %s\n", display_safe(l).c_str());
+    return finish_signals();
 }
 
 } // namespace tt::tui

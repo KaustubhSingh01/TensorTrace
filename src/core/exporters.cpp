@@ -801,6 +801,66 @@ std::string manifest_to_json(const RunManifest& m) {
     return o;
 }
 
+bool manifest_from_json(std::string_view json, RunManifest& out) {
+    std::vector<JsonMember> members;
+    if (!json_object_members(json, members)) return false;
+    RunManifest m;
+    // An unsigned decimal integer; JSON null leaves the field unset.
+    const auto uint_member = [](const JsonMember& jm, uint64_t limit, uint64_t& v, bool& set) {
+        if (!jm.is_string && jm.value == "null") return true;
+        if (jm.is_string || jm.value.empty() || jm.value.size() > 20) return false;
+        uint64_t x = 0;
+        for (const char c : jm.value) {
+            if (c < '0' || c > '9') return false;
+            const uint64_t d = uint64_t(c - '0');
+            if (x > (limit - d) / 10) return false;
+            x = x * 10 + d;
+        }
+        v = x;
+        set = true;
+        return true;
+    };
+    for (const JsonMember& jm : members) {
+        std::string* text = nullptr;
+        if (jm.key == "model_id") text = &m.model_id;
+        else if (jm.key == "backend") text = &m.backend;
+        else if (jm.key == "dtype") text = &m.dtype;
+        else if (jm.key == "quant") text = &m.quant;
+        else if (jm.key == "device") text = &m.device;
+        else if (jm.key == "timing_source") text = &m.timing_source;
+        else if (jm.key == "git_sha") text = &m.git_sha;
+        else if (jm.key == "hostname") text = &m.hostname;
+        else if (jm.key == "prompt_hash") text = &m.prompt_hash;
+        else if (jm.key == "session") text = &m.session;
+        else if (jm.key == "notes") text = &m.notes;
+        if (text != nullptr) {
+            if (jm.is_string) *text = jm.value;
+            else if (jm.value != "null") return false;
+            continue;
+        }
+        bool set = false;
+        uint64_t v = 0;
+        if (jm.key == "n_layers") {
+            if (!uint_member(jm, UINT32_MAX, v, set)) return false;
+            m.n_layers = uint32_t(v);
+        } else if (jm.key == "seed") {
+            if (!uint_member(jm, UINT64_MAX, v, set)) return false;
+            m.seed = v;
+            m.has_seed = set;
+        } else if (jm.key == "started_realtime_ns") {
+            if (!uint_member(jm, UINT64_MAX, v, set)) return false;
+            m.started_realtime_ns = v;
+        } else if (jm.key == "producer_manifest") {
+            // manifest_to_json embeds an object as JSON and anything else as a string.
+            if (jm.is_string) m.producer_manifest = jm.value;
+            else if (jm.value.size() >= 2 && jm.value.front() == '{') m.producer_manifest = jm.value;
+            else if (jm.value != "null") return false;
+        }
+    }
+    out = std::move(m);
+    return true;
+}
+
 // =========================================================================================
 // JSONL / CSV
 // =========================================================================================

@@ -1,14 +1,16 @@
-// tensortrace: attach the live TUI to a traced session.
+// tensortrace: the TUI and its subcommands.
 //
 //   tensortrace [--session NAME] [--from-tail] [--hz N] [--export-dir DIR] [anomaly options]
+//   tensortrace record -o FILE [options]          (src/cli/record.cpp)
+//   tensortrace replay FILE [--speed X] [--paused] [--hz N] [--export-dir DIR] [anomaly options]
 //
 // Exit codes: 0 after q, 128 + signal after SIGINT / SIGTERM / SIGHUP, 1 when the terminal
-// cannot be used, 2 for invalid arguments.
+// cannot be used (or, for replay, the file cannot be read), 2 for invalid arguments.
+#include "cli_common.hpp"
+
 #include "tensortrace/exporters.hpp"
 #include "tensortrace/tui.hpp"
 
-#include <cerrno>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,9 +21,12 @@ namespace {
 
 void usage(std::FILE* f) {
     std::fprintf(f,
-                 "usage: tensortrace [options]\n"
+                 "usage: tensortrace [options]              attach the TUI to a live session\n"
+                 "       tensortrace record -o FILE [...]   record a live session to a .ttrc file\n"
+                 "       tensortrace replay FILE [...]      replay a .ttrc file in the TUI\n"
                  "\n"
                  "Attach the six-panel TUI to a live TensorTrace session (shared-memory ring).\n"
+                 "tensortrace record --help and tensortrace replay --help describe the others.\n"
                  "\n"
                  "options:\n"
                  "  --session NAME    ring to attach to, e.g. /tt_1234_0badf00d (default:\n"
@@ -41,41 +46,78 @@ void usage(std::FILE* f) {
                  int(tt::anomaly_options_help().size()), tt::anomaly_options_help().data());
 }
 
-bool parse_hz(const char* s, double* out) {
-    if (s == nullptr || *s == '\0') return false;
-    errno = 0;
-    char* end = nullptr;
-    const double v = std::strtod(s, &end);
-    if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v) || v < 1.0 || v > 60.0) return false;
-    *out = v;
-    return true;
+void replay_usage(std::FILE* f) {
+    std::fprintf(f,
+                 "usage: tensortrace replay FILE [options]\n"
+                 "\n"
+                 "Plays a .ttrc recording (tensortrace record) into the six-panel TUI at its\n"
+                 "recorded pace. The anomaly detector judges it again with the options below.\n"
+                 "\n"
+                 "options:\n"
+                 "  --speed X         playback speed: 1 = as recorded (default), 0 = as fast as\n"
+                 "                    possible, else 1/64..64 (e.g. 0.25 or 8)\n"
+                 "  --paused          start paused (P plays, Right plays one token)\n"
+                 "  --hz N            redraw rate, 1..60 (default 25)\n"
+                 "  --export-dir DIR  directory for the e / v exports of the replayed packets\n"
+                 "  -h, --help        show this help\n"
+                 "\n"
+                 "%.*s"
+                 "\n"
+                 "Keys: P play / pause, Right next token, < / > speed, r restart, ? help, q quit.\n"
+                 "A damaged file plays up to its last intact record and shows the error.\n",
+                 int(tt::anomaly_options_help().size()), tt::anomaly_options_help().data());
 }
 
-// A ring name the reader can open: "/" followed by 1..250 safe characters.
-bool valid_session_name(std::string_view n) {
-    if (n.size() < 2 || n.size() > 251 || n[0] != '/') return false;
-    for (size_t i = 1; i < n.size(); ++i) {
-        const char c = n[i];
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-                        c == '-' || c == '.';
-        if (!ok) return false;
+// Options shared by the live TUI and replay. Returns true when argv[i] was one of them (and
+// advances i past its value); exits 2 on a missing or invalid value; false for anything else.
+bool view_option(const char* prog, int argc, char** argv, int& i, double& hz, std::string& export_dir,
+                 tt::AnomalyConfig& anomaly, size_t& drift_window) {
+    const std::string_view a = argv[i];
+    const auto value = [&]() -> const char* {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    if (a == "--hz") {
+        const char* v = value();
+        if (!tt::cli::parse_real(v, 1.0, 60.0, &hz)) {
+            std::fprintf(stderr, "%s: --hz must be a number from 1 to 60 (got '%s')\n", prog, v);
+            std::exit(2);
+        }
+        return true;
     }
+    if (a == "--export-dir") {
+        const char* v = value();
+        if (*v == '\0') {
+            std::fprintf(stderr, "%s: --export-dir must not be empty\n", prog);
+            std::exit(2);
+        }
+        export_dir = v;
+        return true;
+    }
+    // The detector's options (all of them take a value).
+    std::string err;
+    const char* v = i + 1 < argc ? argv[i + 1] : "";
+    const int rc = tt::parse_anomaly_option(a, v, anomaly, drift_window, &err);
+    if (rc == 0) return false;
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "%s: %s needs a value\n", prog, argv[i]);
+        std::exit(2);
+    }
+    if (rc < 0) {
+        std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
+        std::exit(2);
+    }
+    ++i;
     return true;
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
+int attach_main(int argc, char** argv) {
     tt::tui::TuiOptions o;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        auto value = [&](const char* opt) -> const char* {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "tensortrace: %s needs a value\n", opt);
-                std::exit(2);
-            }
-            return argv[++i];
-        };
         if (a == "-h" || a == "--help") {
             usage(stdout);
             return 0;
@@ -85,48 +127,80 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a == "--session") {
-            const char* v = value("--session");
-            std::string name = v;
-            if (!name.empty() && name[0] != '/') name.insert(0, "/");
-            if (!valid_session_name(name)) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "tensortrace: --session needs a value\n");
+                return 2;
+            }
+            const char* v = argv[++i];
+            o.session = tt::cli::session_arg(v);
+            if (o.session.empty()) {
                 std::fprintf(stderr, "tensortrace: invalid --session '%s' (expected /NAME of [A-Za-z0-9_.-])\n", v);
                 return 2;
             }
-            o.session = name;
         } else if (a == "--from-tail") {
             o.from_tail = true;
-        } else if (a == "--hz") {
-            const char* v = value("--hz");
-            if (!parse_hz(v, &o.refresh_hz)) {
-                std::fprintf(stderr, "tensortrace: --hz must be a number from 1 to 60 (got '%s')\n", v);
-                return 2;
-            }
-        } else if (a == "--export-dir") {
-            const char* v = value("--export-dir");
-            if (*v == '\0') {
-                std::fprintf(stderr, "tensortrace: --export-dir must not be empty\n");
-                return 2;
-            }
-            o.export_dir = v;
-        } else {
-            // The detector's options (all of them take a value).
-            std::string err;
-            const char* v = i + 1 < argc ? argv[i + 1] : "";
-            const int rc = tt::parse_anomaly_option(a, v, o.anomaly, o.drift_window, &err);
-            if (rc == 0) {
-                std::fprintf(stderr, "tensortrace: unknown argument '%s' (see --help)\n", argv[i]);
-                return 2;
-            }
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "tensortrace: %s needs a value\n", argv[i]);
-                return 2;
-            }
-            if (rc < 0) {
-                std::fprintf(stderr, "tensortrace: %s\n", err.c_str());
-                return 2;
-            }
-            ++i;
+        } else if (!view_option("tensortrace", argc, argv, i, o.refresh_hz, o.export_dir, o.anomaly, o.drift_window)) {
+            std::fprintf(stderr, "tensortrace: unknown argument '%s' (see --help)\n", argv[i]);
+            return 2;
         }
     }
     return tt::tui::run_live(o);
+}
+
+} // namespace
+
+namespace tt::cli {
+
+int replay_main(int argc, char** argv) {
+    tui::ReplayOptions o;
+    bool have_path = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "-h" || a == "--help") {
+            replay_usage(stdout);
+            return 0;
+        }
+        if (a == "--speed") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "tensortrace replay: --speed needs a value\n");
+                return 2;
+            }
+            const char* v = argv[++i];
+            double s = 0;
+            if (!parse_real(v, 0.0, 64.0, &s) || (s > 0 && s < 1.0 / 64)) {
+                std::fprintf(stderr, "tensortrace replay: --speed must be 0 (as fast as possible) or 1/64..64 (got '%s')\n", v);
+                return 2;
+            }
+            o.speed = s;
+        } else if (a == "--paused") {
+            o.paused = true;
+        } else if (view_option("tensortrace replay", argc, argv, i, o.refresh_hz, o.export_dir, o.anomaly, o.drift_window)) {
+            continue;
+        } else if (!a.empty() && a[0] == '-' && a != "-") {
+            std::fprintf(stderr, "tensortrace replay: unknown argument '%s' (see tensortrace replay --help)\n", argv[i]);
+            return 2;
+        } else if (have_path) {
+            std::fprintf(stderr, "tensortrace replay: one FILE only (got '%s' and '%s')\n", o.path.c_str(), argv[i]);
+            return 2;
+        } else {
+            o.path = argv[i];
+            have_path = true;
+        }
+    }
+    if (!have_path || o.path.empty()) {
+        std::fprintf(stderr, "tensortrace replay: FILE is required (see tensortrace replay --help)\n");
+        return 2;
+    }
+    return tui::run_replay(o);
+}
+
+} // namespace tt::cli
+
+int main(int argc, char** argv) {
+    if (argc >= 2) {
+        const std::string_view cmd = argv[1];
+        if (cmd == "record") return tt::cli::record_main(argc - 1, argv + 1);
+        if (cmd == "replay") return tt::cli::replay_main(argc - 1, argv + 1);
+    }
+    return attach_main(argc, argv);
 }

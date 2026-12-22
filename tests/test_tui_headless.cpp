@@ -29,18 +29,21 @@
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -935,6 +938,138 @@ void build_hostile(tt::SessionState& s) {
     }
 }
 
+// ---- replay keys, speed ladder and replay status (P3.2) -------------------------------------------
+void test_replay_keys(tt::SessionState& s) {
+    std::printf("\n-- replay keys, speed ladder and replay status (P3.2) --\n");
+    auto none = [](tt::SessionState&, tui::ViewState&) {};
+    const std::vector<KeyCase> cases = {
+        {"P", tui::Panel::Topology, none, {Event::Character('P')}},
+        {"Right", tui::Panel::Stream, none, {Event::ArrowRight}},
+        {"< / >", tui::Panel::Attention, none, {Event::Character('<'), Event::Character('>')}},
+        {"r", tui::Panel::Flame, none, {Event::Character('r')}},
+    };
+    bool covered = cases.size() == tui::replay_key_bindings().size();
+    for (const auto& b : tui::replay_key_bindings()) {
+        covered = covered && b.where == "replay" &&
+                  std::any_of(cases.begin(), cases.end(), [&](const KeyCase& c) { return c.keys == b.keys; });
+    }
+    CHECK(covered, "replay key table and tests match one to one (all marked \"replay\")");
+    for (const auto& c : cases) {
+        tui::ViewState v;
+        v.replay = true;
+        v.focus = c.focus;
+        c.setup(s, v);
+        bool ok = true;
+        std::string before = snapshot(s, v, tui::Action::None);
+        for (const Event& e : c.events) {
+            tui::Action a = tui::Action::None;
+            const bool consumed = tui::handle_event(e, s, v, &a);
+            const std::string after = snapshot(s, v, a);
+            ok = ok && consumed && after != before;
+            before = after;
+        }
+        CHECK(ok, "replay key '" + std::string(c.keys) + "' has an effect");
+    }
+    {
+        tui::ViewState v;
+        v.replay = true;
+        tui::Action a = tui::Action::None;
+        bool ok = tui::handle_event(Event::Character('P'), s, v, &a) && a == tui::Action::PlayPause;
+        ok = ok && tui::handle_event(Event::ArrowRight, s, v, &a) && a == tui::Action::StepToken;
+        ok = ok && tui::handle_event(Event::Character('<'), s, v, &a) && a == tui::Action::Slower;
+        ok = ok && tui::handle_event(Event::Character('>'), s, v, &a) && a == tui::Action::Faster;
+        ok = ok && tui::handle_event(Event::Character('r'), s, v, &a) && a == tui::Action::Restart;
+        CHECK(ok, "P play / pause, Right step, < slower, > faster, r restart");
+        tui::ViewState live;
+        bool unbound = true;
+        for (const Event& e : {Event::Character('P'), Event::ArrowRight, Event::Character('<'), Event::Character('>'),
+                               Event::Character('r')}) {
+            tui::Action la = tui::Action::None;
+            unbound = unbound && !tui::handle_event(e, s, live, &la) && la == tui::Action::None;
+        }
+        CHECK(unbound, "live, the replay keys are not bound (no dead keys)");
+        v.help = true;
+        CHECK(tui::handle_event(Event::Character('P'), s, v, &a) && a == tui::Action::None && v.help,
+              "the help overlay keeps the keyboard during a replay too");
+    }
+    {
+        tui::SourceStatus st;
+        st.mode = "replay";
+        st.state = "paused";
+        st.session = "run.ttrc";
+        tui::ViewState hv;
+        hv.replay = true;
+        hv.help = true;
+        const auto prefix = [](std::string_view action) { return std::string(action.substr(0, 20)); };
+        const std::string htxt = text_of(draw(tui::render_dashboard(s, hv, st, 200, 60), 200, 60));
+        bool all = true;
+        for (const auto& k : tui::key_bindings(true)) all = all && has(htxt, std::string(k.keys));
+        for (const auto& k : tui::replay_key_bindings()) all = all && has(htxt, prefix(k.action));
+        CHECK(all && tui::key_bindings(true).size() == tui::key_bindings().size() + tui::replay_key_bindings().size(),
+              "the replay help lists the replay keys and every live key");
+        tui::ViewState lv;
+        lv.help = true;
+        const std::string ltxt = text_of(draw(tui::render_dashboard(s, lv, tui::SourceStatus{}, 200, 60), 200, 60));
+        bool no_replay = true;
+        for (const auto& k : tui::replay_key_bindings()) no_replay = no_replay && !has(ltxt, prefix(k.action));
+        CHECK(no_replay, "the live help does not list the replay keys");
+        const std::string small = text_of(draw(tui::render_dashboard(s, hv, st, 80, 24), 80, 24));
+        bool first = true;
+        for (const auto& k : tui::replay_key_bindings()) first = first && has(small, prefix(k.action));
+        CHECK(first && has(small, "more: enlarge the terminal"),
+              "at 80x24 the replay keys come first and the clipped rows are announced");
+    }
+    {
+        double v = 1.0;
+        std::string up;
+        for (int i = 0; i < 8; ++i) {
+            v = tui::replay_speed_step(v, +1);
+            up += tui::replay_speed_label(v) + " ";
+        }
+        CHECK(up == "\u00d72 \u00d74 \u00d78 \u00d716 \u00d732 \u00d764 \u00d7max \u00d7max ",
+              "> climbs x2 .. x64, then as fast as possible (got " + up + ")");
+        v = 1.0;
+        std::string down;
+        for (int i = 0; i < 8; ++i) {
+            v = tui::replay_speed_step(v, -1);
+            down += tui::replay_speed_label(v) + " ";
+        }
+        CHECK(down == "\u00d71/2 \u00d71/4 \u00d71/8 \u00d71/16 \u00d71/32 \u00d71/64 \u00d71/64 \u00d71/64 ",
+              "< halves down to x1/64 (got " + down + ")");
+        CHECK(tui::replay_speed_step(0.0, -1) == 64.0 && tui::replay_speed_step(3.0, +1) == 4.0 &&
+                  tui::replay_speed_step(3.0, -1) == 2.0 && tui::replay_speed_label(1.5) == "\u00d71.5" &&
+                  tui::replay_speed_label(1.0) == "\u00d71",
+              "from max < goes to x64; x3 steps to x4 / x2; labels x1.5 and x1");
+    }
+    {
+        tui::SourceStatus st;
+        st.mode = "replay";
+        st.state = "paused";
+        st.session = "run.ttrc";
+        st.speed = 0.25;
+        st.packets_read = 10;
+        st.total = 100;
+        tui::ViewState v;
+        v.replay = true;
+        const std::string txt = text_of(draw(tui::render_dashboard(s, v, st, 160, 40), 160, 40));
+        CHECK(has(txt, "REPLAY PAUSED") && has(txt, "run.ttrc") && has(txt, "\u00d71/4") && has(txt, "10/100") &&
+                  !has(txt, "drop "),
+              "status bar: REPLAY PAUSED, the file, the speed and packets played / held");
+        CHECK(has(txt, "P play/pause"), "the key-hint line starts with the replay controls");
+        st.state = "error";
+        st.detail = "record 7 at byte 31272: CRC-32 mismatch";
+        const std::string bad = text_of(draw(tui::render_dashboard(s, v, st, 160, 40), 160, 40));
+        CHECK(has(bad, "REPLAY ERROR") && has(bad, "CRC-32 mismatch"), "a damaged file: ERROR and the reason in the status bar");
+        st.state = "ended";
+        st.detail.clear();
+        const std::string end = text_of(draw(tui::render_dashboard(s, v, st, 80, 24), 80, 24));
+        CHECK(has(end, "REPLAY ENDED"), "ENDED fits the 80x24 status bar");
+        tui::ViewState live_view;
+        const std::string live = text_of(draw(tui::render_dashboard(s, live_view, tui::SourceStatus{}, 160, 40), 160, 40));
+        CHECK(!has(live, "REPLAY") && !has(live, "P play/pause"), "live: no replay status, no replay hints");
+    }
+}
+
 void test_hostile() {
     std::printf("\n-- hostile and edge-case packets --\n");
     tt::SessionState s(tui::view_limits());
@@ -1397,6 +1532,353 @@ void test_live_binary(const std::string& bin) {
     shm_unlink(name.c_str());
 }
 
+// ---- tensortrace record / replay (P3.2) --------------------------------------------------------------
+// Runs the binary without a terminal; stdout and stderr go to *out. Returns the exit code.
+int run_captured(const std::string& bin, const std::vector<std::string>& args, std::string* out = nullptr) {
+    std::vector<std::string> argv_s = {bin};
+    argv_s.insert(argv_s.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    for (auto& a : argv_s) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) { // only async-signal-safe calls until exec
+        const int devnull = open("/dev/null", O_RDONLY);
+        dup2(devnull, 0);
+        dup2(fds[1], 1);
+        dup2(fds[1], 2);
+        execv(bin.c_str(), argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string o;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = read(fds[0], buf, sizeof buf);
+        if (n > 0) o.append(buf, size_t(n));
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (out) *out = o;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
+}
+
+std::string read_file(const std::string& path) {
+    std::string out;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return out;
+    char buf[65536];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+bool write_file(const std::string& path, const std::string& bytes) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) return false;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    return std::fclose(f) == 0 && ok;
+}
+
+// Every packet of a .ttrc file; *end is its final status.
+std::vector<tt::PacketPayload> read_ttrc(const std::string& path, tt::TtrcStatus* end, tt::RunManifest* m = nullptr) {
+    std::vector<tt::PacketPayload> out;
+    tt::TtrcReader r;
+    *end = tt::TtrcStatus::IoError;
+    if (!r.open(path)) return out;
+    if (m) *m = r.manifest();
+    tt::PacketPayload p{};
+    for (;;) {
+        const tt::TtrcStatus s = r.next(p);
+        if (s != tt::TtrcStatus::Ok) {
+            *end = s;
+            return out;
+        }
+        out.push_back(p);
+    }
+}
+
+// The files of a directory with this suffix.
+std::vector<std::string> files_in(const std::string& dir, const std::string& suffix) {
+    std::vector<std::string> out;
+    DIR* d = opendir(dir.c_str());
+    if (d == nullptr) return out;
+    while (const dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            out.push_back(dir + "/" + n);
+        }
+    }
+    closedir(d);
+    return out;
+}
+
+size_t count_lines(const std::string& text) { return size_t(std::count(text.begin(), text.end(), '\n')); }
+
+// The pty output received after `mark` (a Child::total value), even when the tail was trimmed.
+std::string since(const Child& c, uint64_t mark) {
+    const uint64_t n = c.total - mark;
+    return n >= c.tail.size() ? c.tail : c.tail.substr(c.tail.size() - size_t(n));
+}
+
+// Pumps the pty for `ms` milliseconds.
+void settle(Child* c, int ms) {
+    const uint64_t until = tt::monotonic_ns() + uint64_t(ms) * 1'000'000ull;
+    while (tt::monotonic_ns() < until) pump(c, 10);
+}
+
+void test_record_replay(const std::string& bin) {
+    std::printf("\n-- tensortrace record / replay (P3.2) --\n");
+    if (bin.empty() || access(bin.c_str(), X_OK) != 0) {
+        CHECK(false, "tensortrace binary for record / replay");
+        return;
+    }
+    char dirbuf[96];
+    std::snprintf(dirbuf, sizeof dirbuf, "/dev/shm/tensortrace-rr-test-%d", int(getpid()));
+    const std::string dir = dirbuf;
+    CHECK(mkdir(dir.c_str(), 0700) == 0, "private test directory on tmpfs");
+    const std::string run = dir + "/run.ttrc";
+    const int attach_ms = 60'000; // sanitizer builds start slowly
+    std::string out;
+
+    // ---- arguments ----
+    CHECK(run_captured(bin, {"record"}, &out) == 2 && has(out, "-o FILE is required"), "record without -o exits 2");
+    CHECK(run_captured(bin, {"record", "-o"}, &out) == 2 && has(out, "needs a value"), "record -o without a value exits 2");
+    CHECK(run_captured(bin, {"record", "-o", run, "--duration", "0"}) == 2 &&
+              run_captured(bin, {"record", "-o", run, "--duration", "abc"}) == 2 &&
+              run_captured(bin, {"record", "-o", run, "--max-packets", "0"}) == 2 &&
+              run_captured(bin, {"record", "-o", run, "--session", "/bad name"}) == 2 &&
+              run_captured(bin, {"record", "-o", run, "--bogus"}) == 2,
+          "invalid record arguments exit 2");
+    CHECK(access(run.c_str(), F_OK) != 0, "invalid arguments create no file");
+    CHECK(run_captured(bin, {"record", "--help"}, &out) == 0 && has(out, "usage: tensortrace record"), "record --help exits 0");
+    CHECK(run_captured(bin, {"replay"}, &out) == 2 && has(out, "FILE is required") &&
+              run_captured(bin, {"replay", "a.ttrc", "b.ttrc"}) == 2 && run_captured(bin, {"replay", "--speed", "100", "a"}) == 2 &&
+              run_captured(bin, {"replay", "--speed", "0.001", "a"}) == 2 && run_captured(bin, {"replay", "a", "--speed"}) == 2 &&
+              run_captured(bin, {"replay", "a", "--hz", "0"}) == 2 && run_captured(bin, {"replay", "a", "--bogus"}) == 2,
+          "invalid replay arguments exit 2");
+    CHECK(run_captured(bin, {"replay", "--help"}, &out) == 0 && has(out, "usage: tensortrace replay"), "replay --help exits 0");
+    CHECK(run_captured(bin, {"--help"}, &out) == 0 && has(out, "tensortrace record -o FILE") && has(out, "tensortrace replay FILE"),
+          "the top-level help names record and replay");
+    CHECK(run_captured(bin, {"replay", dir + "/missing.ttrc"}, &out) == 1 && has(out, "cannot open"),
+          "replay of a missing file exits 1 before the TUI");
+    const std::string garbage = dir + "/garbage.ttrc";
+    CHECK(write_file(garbage, "hello, this is not a recording\n") && run_captured(bin, {"replay", garbage}, &out) == 1 &&
+              has(out, "not a .ttrc file (bad magic)"),
+          "replay of a file that is not .ttrc exits 1 (bad magic)");
+
+    // ---- no producer: a valid empty recording ----
+    const std::string none = unique_name("none");
+    const int rc_empty = run_captured(bin, {"record", "--session", none, "-o", run, "--duration", "0.3"}, &out);
+    tt::TtrcStatus end = tt::TtrcStatus::IoError;
+    tt::RunManifest m;
+    const auto empty = read_ttrc(run, &end, &m);
+    CHECK(rc_empty == 0 && has(out, "no session was attached") && empty.empty() && end == tt::TtrcStatus::End &&
+              m.session == none && !m.hostname.empty(),
+          "record --duration without a producer writes a valid empty file (session + host in the manifest)");
+    struct stat st {};
+    CHECK(stat(run.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the recording is created 0600");
+    CHECK(run_captured(bin, {"record", "--session", none, "-o", run, "--duration", "0.1"}, &out) == 1 &&
+              has(out, "exists (use --force"),
+          "an existing file is not replaced without --force");
+    CHECK(run_captured(bin, {"record", "--session", none, "-o", run, "--duration", "0.1", "--force", "-q"}, &out) == 0 &&
+              out.empty(),
+          "--force replaces it; -q prints nothing");
+    CHECK(run_captured(bin, {"replay", run}, &out) == 1 && has(out, "needs a terminal"),
+          "replay of a valid file without a terminal exits 1");
+    CHECK(run_captured(bin, {"record", "--session", none, "-o", dir + "/missing/run.ttrc", "--duration", "0.1"}, &out) == 1,
+          "an output directory that does not exist: exit 1");
+    std::remove(run.c_str());
+
+    // ---- a whole demo session, compared with an independent reader ----
+    const std::string name = unique_name("rec");
+    auto cfg = make<ttrc_session_config>();
+    cfg.capacity = 1u << 13;
+    cfg.shm_name = name.c_str();
+    if (ttrc_session_open(&cfg) != TTRC_OK) {
+        CHECK(false, "open a ring to record");
+        return;
+    }
+    std::vector<tt::PacketPayload> published;
+    {
+        tt::demo::Simulator sim(demo_options(6));
+        Feed feed(name);
+        bool ok = feed.attach() && sim.publish_session_meta() == TTRC_OK;
+        Child rec;
+        ok = ok && spawn_pty(bin, {"record", "--session", name, "-o", run, "--json"}, 120, 40, &rec);
+        const bool recording = ok && wait_for(&rec, [&] { return has(rec.tail, "recording " + name); }, attach_ms);
+        CHECK(recording, "record attaches to the live session");
+        while (recording && !sim.finished()) {
+            if (sim.step() != TTRC_OK) break;
+            feed.drain(nullptr);
+        }
+        CHECK(ttrc_session_close() == TTRC_OK, "the producer closes its session");
+        feed.drain(nullptr);
+        shm_unlink(name.c_str());
+        published = feed.all;
+        const bool done = recording && wait_exit(&rec, attach_ms);
+        const std::string n = std::to_string(published.size());
+        CHECK(done && exit_code(rec) == 0, "record exits 0 once the session is closed (got " + std::to_string(exit_code(rec)) + ")");
+        CHECK(has(rec.tail, "\"stopped\":\"closed\"") && has(rec.tail, "\"packets\":" + n + ",") &&
+                  has(rec.tail, "\"dropped\":0") && has(rec.tail, "\"corrupt\":0") && has(rec.tail, "\"ok\":true"),
+              "--json summary: stopped closed, " + n + " packets, 0 dropped, 0 corrupt");
+        CHECK(no_sanitizer_report(rec.tail), "no sanitizer report from record");
+        kill_child(&rec);
+    }
+    tt::RunManifest fm;
+    const std::vector<tt::PacketPayload> recorded = read_ttrc(run, &end, &fm);
+    bool identical = end == tt::TtrcStatus::End && recorded.size() == published.size() && published.size() > 500;
+    for (size_t i = 0; identical && i < recorded.size(); ++i) {
+        identical = std::memcmp(&recorded[i], &published[i], sizeof recorded[i]) == 0;
+    }
+    CHECK(identical, "the file holds every packet, byte-identical to an independent reader (" +
+                         std::to_string(published.size()) + " packets)");
+    tt::RunManifest want;
+    for (const auto& p : published) tt::manifest_merge_session_meta(want, p);
+    CHECK(fm.session == name && !fm.hostname.empty() && !fm.model_id.empty() && fm.model_id == want.model_id &&
+              fm.n_layers == want.n_layers && fm.has_seed && fm.seed == want.seed && fm.backend == want.backend,
+          "the manifest carries the session, the host and the producer's SessionMeta");
+
+    // ---- SIGINT while recording a running producer ----
+    {
+        const std::string name2 = unique_name("recsig");
+        const std::string run2 = dir + "/sigint.ttrc";
+        cfg.shm_name = name2.c_str();
+        if (ttrc_session_open(&cfg) == TTRC_OK) {
+            Child c;
+            const bool spawned = spawn_pty(bin, {"record", "--session", name2, "-o", run2, "--json"}, 120, 40, &c);
+            const bool up = spawned && wait_for(&c, [&] { return has(c.tail, "recording " + name2); }, attach_ms);
+            Publisher pub; // starts once record is attached: the ring cannot wrap before it is read
+            if (up) pub.start();
+            while (up && pub.steps.load() < 4) pump(&c, 10);
+            if (up) kill(c.pid, SIGINT);
+            const bool gone = up && wait_exit(&c, 30'000);
+            CHECK(gone && exit_code(c) == 0 && has(c.tail, "\"stopped\":\"signal\"") && has(c.tail, "\"ok\":true"),
+                  "SIGINT stops record cleanly: exit 0, \"stopped\":\"signal\"");
+            pub.finish();
+            const auto got = read_ttrc(run2, &end);
+            CHECK(!got.empty() && end == tt::TtrcStatus::End && got.front().packet_type == TTRC_PKT_SESSION_META,
+                  "the interrupted recording ends on a whole record and starts with SessionMeta (" +
+                      std::to_string(got.size()) + " packets)");
+            CHECK(no_sanitizer_report(c.tail), "no sanitizer report after SIGINT");
+            kill_child(&c);
+            ttrc_session_close();
+            shm_unlink(name2.c_str());
+        } else {
+            CHECK(false, "open a ring for the SIGINT case");
+        }
+        std::remove(run2.c_str());
+    }
+
+    // ---- replay in a pseudo-terminal: paused start, token steps, speed, play to the end ----
+    const std::string n = std::to_string(recorded.size());
+    uint64_t last = 0; // the status bar shows the last TokenBoundary's token
+    for (const auto& p : recorded) {
+        if (p.packet_type == TTRC_PKT_TOKEN_BOUNDARY) last = std::max<uint64_t>(last, p.token_index);
+    }
+    const std::string exports = dir + "/exports";
+    mkdir(exports.c_str(), 0700);
+    {
+        Child c;
+        CHECK(spawn_pty(bin, {"replay", run, "--paused", "--export-dir", exports}, 120, 40, &c),
+              "spawn tensortrace replay --paused in a 120x40 pty");
+        const bool up = wait_for(
+            &c, [&] { return has(c.tail, "\x1b[?1049h") && has(c.tail, "REPLAY PAUSED") && has(c.tail, "TOPOLOGY"); },
+            attach_ms);
+        CHECK(up, "replay opens the six panels, paused");
+        if (up) {
+            settle(&c, 300);
+            CHECK(last_token(c.tail) == -1, "paused at the start: nothing is played");
+            (void)!write(c.fd, "e", 1); // export what the replay plays
+            CHECK(wait_for(&c, [&] { return has(c.tail, "\u25cf JSONL"); }, 20'000),
+                  "e starts a JSONL export of the replay (\u25cf JSONL in the status bar)");
+            (void)!write(c.fd, "\x1b[C", 3);
+            const bool t0 = wait_for(&c, [&] { return last_token(c.tail) == 0; }, 20'000);
+            settle(&c, 300);
+            CHECK(t0 && last_token(c.tail) == 0, "Right plays the first token (the prefill) and pauses again");
+            (void)!write(c.fd, "\x1b[C", 3);
+            const bool t1 = wait_for(&c, [&] { return last_token(c.tail) == 1; }, 20'000);
+            settle(&c, 300);
+            CHECK(t1 && last_token(c.tail) == 1, "the next Right plays exactly token 1");
+            (void)!write(c.fd, ">", 1);
+            CHECK(wait_for(&c, [&] { return has(c.tail, "speed \u00d72"); }, 20'000), "> doubles the speed (x2 shown)");
+            (void)!write(c.fd, "P", 1);
+            const bool ended = wait_for(&c, [&] { return has(c.tail, "REPLAY ENDED"); }, 60'000);
+            settle(&c, 200);
+            CHECK(ended && last_token(c.tail) == long(last),
+                  "P plays to the end: ENDED at the last token (" + std::to_string(last) + ")");
+            (void)!write(c.fd, "?", 1);
+            CHECK(wait_for(&c, [&] { return has(c.tail, "restart from the first"); }, 20'000),
+                  "? lists the replay keys during a replay");
+            (void)!write(c.fd, "?", 1);
+            (void)!write(c.fd, "e", 1);
+            settle(&c, 400);
+            const uint64_t mark = c.total;
+            settle(&c, 1200); // the idle redraw (every 500 ms) sends whole frames
+            const std::string after = since(c, mark);
+            CHECK(has(after, "REPLAY ENDED") && !has(after, "\u25cf JSONL"), "e closes the export (\u25cf JSONL is gone)");
+            (void)!write(c.fd, "r", 1);
+            CHECK(wait_for(&c, [&] { return has(c.tail, "restarted from the first record"); }, 20'000),
+                  "r restarts from the first record");
+            settle(&c, 300);
+            (void)!write(c.fd, "q", 1);
+            const bool gone = wait_exit(&c, 20'000);
+            CHECK(gone && exit_code(c) == 0, "q exits 0 (got " + std::to_string(exit_code(c)) + ")");
+            CHECK(restored_after_last_frame(c.tail), "the terminal is restored");
+            CHECK(has(c.tail, "replay of " + run + ": " + n + " of " + n + " packets (complete)"),
+                  "exit summary: " + n + " of " + n + " packets (complete)");
+            CHECK(has(c.tail, "export JSONL: " + exports + "/tensortrace") && has(c.tail, ".jsonl (" + n + " packets)"),
+                  "exit summary: the JSONL export with all " + n + " packets");
+            const std::vector<std::string> jsonl = files_in(exports, ".jsonl");
+            const std::string text = jsonl.size() == 1 ? read_file(jsonl[0]) : std::string();
+            CHECK(jsonl.size() == 1 && count_lines(text) == recorded.size() + 1 && has(text, "\"session\":\"" + name + "\""),
+                  "the JSONL export holds the recording's manifest line and all " + n + " packets");
+            for (const std::string& f : jsonl) std::remove(f.c_str());
+            CHECK(no_sanitizer_report(c.tail), "no sanitizer report from replay");
+        }
+        kill_child(&c);
+    }
+    rmdir(exports.c_str());
+
+    // ---- a damaged record: the intact part plays, the status bar says where it broke ----
+    {
+        std::string bytes = read_file(run);
+        const std::string damaged = dir + "/damaged.ttrc";
+        const size_t data = bytes.size() - recorded.size() * tt::kTtrcRecordBytes;
+        const bool made = recorded.size() > 60 && data < bytes.size();
+        if (made) bytes[data + 49 * tt::kTtrcRecordBytes + 8 + 100] ^= 0x5a; // record 50's payload
+        Child c;
+        const bool spawned = made && write_file(damaged, bytes) && spawn_pty(bin, {"replay", damaged, "--speed", "0"}, 200, 50, &c);
+        const bool err = spawned && wait_for(&c, [&] { return has(c.tail, "REPLAY ERROR") && has(c.tail, "CRC-32 mismatch"); },
+                                             attach_ms);
+        CHECK(err, "a damaged record: ERROR and the CRC mismatch in the status bar");
+        if (err) {
+            (void)!write(c.fd, "P", 1);
+            CHECK(wait_for(&c, [&] { return has(c.tail, "the file is damaged here"); }, 20'000),
+                  "P after the damage explains why nothing more plays");
+            (void)!write(c.fd, "q", 1);
+            const bool gone = wait_exit(&c, 20'000);
+            CHECK(gone && exit_code(c) == 0 && has(c.tail, "49 of " + n + " packets") &&
+                      has(c.tail, "replay stopped early: record 50 at byte"),
+                  "q exits 0; the summary counts the 49 intact packets and names record 50");
+            CHECK(no_sanitizer_report(c.tail), "no sanitizer report from the damaged replay");
+        }
+        kill_child(&c);
+        std::remove(damaged.c_str());
+    }
+    std::remove(run.c_str());
+    std::remove(garbage.c_str());
+    CHECK(rmdir(dir.c_str()) == 0, "test directory removed (nothing left behind)");
+}
+
 // scripts/run_demo.sh end to end: producer + TUI from one build tree, q, then cleanup.
 void test_run_demo_script(const std::string& script, const std::string& preset) {
     std::printf("\n-- scripts/run_demo.sh in a pseudo-terminal (preset %s) --\n", preset.c_str());
@@ -1444,9 +1926,11 @@ int main(int argc, char** argv) {
     const DemoResult r = run_demo(o, &demo_state);
     test_demo_session(demo_state, r, o);
     test_keys(demo_state);
+    test_replay_keys(demo_state);
     test_hostile();
     test_determinism();
     test_live_binary(argc > 1 ? argv[1] : "");
+    test_record_replay(argc > 1 ? argv[1] : "");
     if (argc > 3) test_run_demo_script(argv[2], argv[3]);
 
     std::printf("\n=== %d passed  %d failed ===\n\n", pass, fail);
