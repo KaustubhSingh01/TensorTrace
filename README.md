@@ -30,7 +30,7 @@ Hook into llama.cpp or any PyTorch/HuggingFace model and watch every layer execu
 
 ### Prerequisites
 - Linux (Ubuntu 20.04+)
-- CMake 3.16+, GCC 9+ or Clang 10+
+- CMake 3.20+, GCC 9+ or Clang 10+
 - Git
 
 ### Build and run
@@ -48,6 +48,46 @@ unzip TensorTrace.zip && cd TensorTrace
 # run the demo (seeded 16-layer simulator + live six-panel TUI, no GPU needed; q quits)
 ./scripts/run_demo.sh          # = ./build/release/bin/tensortrace demo
 ```
+
+### Installing
+
+```bash
+# the binaries, libtensortrace_hook.so, the static consumer core and ggml bridge, the headers and
+# a CMake package (lib/cmake/TensorTrace); installed binaries find the library via RUNPATH
+# $ORIGIN/../lib
+cmake --install build/release --prefix ~/.local/tensortrace
+```
+
+A C or C++ project publishes or reads through the package:
+
+```cmake
+find_package(TensorTrace 2.0 REQUIRED)   # configure with -DCMAKE_PREFIX_PATH=<prefix>
+target_link_libraries(my_producer PRIVATE TensorTrace::tensortrace_hook)  # the C ABI (c_api.h)
+target_link_libraries(my_tool PRIVATE TensorTrace::tensortrace_core)      # reader, .ttrc, diff, exporters (C++17)
+```
+
+`TensorTrace::tensortrace_ggml` is the llama.cpp bridge (`ggml_bridge.h`): a stub unless the
+build had `TENSORTRACE_WITH_LLAMA=ON`, and then it links the llama.cpp checkout it was built
+against by absolute path. A sanitizer build's package must be linked with the same
+`-fsanitize` flags. `tests/install_consumer` is such a project: the `install_consumer` test
+installs the build tree into `build/<preset>/install-test`, builds the project against it and
+runs it and the installed binaries, on every preset.
+
+The Python package (the ctypes binding, the PyTorch tracer and `tensortrace-py`) has no
+required dependencies; the extras add PyTorch, transformers and accelerate (`torch`), pyarrow
+(`parquet`) and pytest / ruff (`dev`). In editable mode it loads
+`build/release/lib/libtensortrace_hook.so` (then `build/debug`) unless `TENSORTRACE_LIB` names a
+library:
+
+```bash
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"   # or: pip install -e ".[dev]"
+uv pip install --python .venv/bin/python -e ".[dev,torch,parquet]"      # install a CUDA torch first if you want one
+export TENSORTRACE_LIB=~/.local/tensortrace/lib/libtensortrace_hook.so  # e.g. an installed library
+```
+
+`docker build -t tensortrace .` builds the release preset, runs ctest and keeps the binaries in
+a runtime image whose default command is the demo (`docker run --rm -it tensortrace`). It has
+not been built on the development machine, which has no Docker.
 
 ### The `tensortrace` command
 

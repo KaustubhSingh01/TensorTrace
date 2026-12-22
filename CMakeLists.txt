@@ -313,12 +313,42 @@ tensortrace_add_test(test_ggml_bridge test_ggml_bridge)
 
 # ---------------------------------------------------------------------------
 # Install: cmake --install <build dir> --prefix <dir>
+# The binaries, the producer library, the static consumer core and bridge, the headers and a
+# CMake package: find_package(TensorTrace) gives TensorTrace::tensortrace_hook,
+# TensorTrace::tensortrace_core and TensorTrace::tensortrace_ggml
+# (cmake/TensorTraceConfig.cmake.in).
 # ---------------------------------------------------------------------------
+include(CMakePackageConfigHelpers)
+set(TENSORTRACE_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/TensorTrace")
 install(TARGETS tensortrace tensortrace_demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(TARGETS tensortrace_hook LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(TARGETS tensortrace_core tensortrace_ggml ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS tensortrace_hook tensortrace_core tensortrace_ggml EXPORT TensorTraceTargets
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# tui.hpp (FTXUI) and demo_sim.hpp belong to libraries that are not installed.
 install(DIRECTORY include/tensortrace DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+  PATTERN "tui.hpp" EXCLUDE PATTERN "demo_sim.hpp" EXCLUDE)
+install(EXPORT TensorTraceTargets NAMESPACE TensorTrace:: DESTINATION ${TENSORTRACE_CMAKE_INSTALL_DIR})
+configure_package_config_file(cmake/TensorTraceConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/TensorTraceConfig.cmake"
+  INSTALL_DESTINATION ${TENSORTRACE_CMAKE_INSTALL_DIR})
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/TensorTraceConfigVersion.cmake"
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/TensorTraceConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/TensorTraceConfigVersion.cmake"
+  DESTINATION ${TENSORTRACE_CMAKE_INSTALL_DIR})
 if(TARGET llama_cli_example)
   install(TARGETS llama_cli_example RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
+
+# The installed tree as a user gets it: cmake --install into <build dir>/install-test, a separate
+# project (tests/install_consumer) built against it with find_package(TensorTrace) and run, and
+# the installed binaries run (cmake/test_install_consumer.cmake). The consumer is compiled with
+# this build's sanitizers, which the installed libraries carry.
+add_test(NAME install_consumer
+  COMMAND ${TENSORTRACE_TEST_LAUNCHER} "${CMAKE_COMMAND}"
+          "-DTT_BUILD_DIR=${CMAKE_BINARY_DIR}" "-DTT_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+          "-DTT_VERSION=${PROJECT_VERSION}" "-DTT_SANITIZE=${TENSORTRACE_SANITIZE}"
+          "-DTT_WITH_LLAMA=${TENSORTRACE_WITH_LLAMA}"
+          -P "${PROJECT_SOURCE_DIR}/cmake/test_install_consumer.cmake")
