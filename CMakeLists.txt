@@ -33,6 +33,7 @@ endif()
 
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag(-Wtsan TENSORTRACE_HAS_WTSAN)
+include(GNUInstallDirs)
 
 # Strict warnings for TensorTrace-owned targets only (third-party code is consumed as SYSTEM).
 function(tensortrace_set_warnings target)
@@ -143,25 +144,63 @@ tensortrace_set_warnings(tensortrace_demo_sim)
 
 add_executable(tensortrace_demo scripts/demo_runner.cpp)
 target_link_libraries(tensortrace_demo PRIVATE tensortrace_demo_sim)
-set_target_properties(tensortrace_demo PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set_target_properties(tensortrace_demo PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}") # libtensortrace_hook.so once installed
 tensortrace_set_warnings(tensortrace_demo)
 
-# Optional llama.cpp bridge: only when explicitly requested, and only if llama.cpp is really found.
+# llama.cpp / ggml producer bridge (include/tensortrace/ggml_bridge.h). Always built: against
+# the llama.cpp in LLAMA_CPP_DIR with TENSORTRACE_WITH_LLAMA=ON, else as a stub whose tracers
+# cannot be created (ttrc_ggml_available() == 0).
+add_library(tensortrace_ggml STATIC src/ggml_bridge.cpp)
+target_include_directories(tensortrace_ggml PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(tensortrace_ggml PUBLIC tensortrace_hook)
+tensortrace_set_warnings(tensortrace_ggml)
+
 if(TENSORTRACE_WITH_LLAMA)
-  find_path(LLAMA_INC llama.h HINTS "${LLAMA_CPP_DIR}/include")
-  find_library(LLAMA_LIB llama HINTS "${LLAMA_CPP_DIR}/lib" "${LLAMA_CPP_DIR}/build/bin" "${LLAMA_CPP_DIR}/build/src")
-  if(LLAMA_INC AND LLAMA_LIB)
-    message(STATUS "llama.cpp found: ${LLAMA_LIB}")
-    add_library(ggml_bridge STATIC src/ggml_bridge.cpp)
-    target_compile_definitions(ggml_bridge PRIVATE LLAMA_CPP_AVAILABLE)
-    target_include_directories(ggml_bridge PRIVATE ${PROJECT_SOURCE_DIR}/include)
-    target_include_directories(ggml_bridge SYSTEM PRIVATE "${LLAMA_INC}")
-    target_link_libraries(ggml_bridge PRIVATE "${LLAMA_LIB}" tensortrace_hook)
-    tensortrace_set_warnings(ggml_bridge)
-  else()
-    message(FATAL_ERROR
-      "TENSORTRACE_WITH_LLAMA=ON but llama.h / libllama were not found under LLAMA_CPP_DIR='${LLAMA_CPP_DIR}'.")
+  # Only the llama.cpp named by LLAMA_CPP_DIR, never a system copy: a checkout with a CMake build
+  # in build/ (headers in include/ and ggml/include/, libraries in build/bin) or an install
+  # prefix (include/, lib/ or lib64/).
+  set(_tt_llama_libdirs "${LLAMA_CPP_DIR}/build/bin" "${LLAMA_CPP_DIR}/lib" "${LLAMA_CPP_DIR}/lib64")
+  # find_* results are cached: search again whenever LLAMA_CPP_DIR names another tree.
+  if(NOT "${LLAMA_CPP_DIR}" STREQUAL "${_TENSORTRACE_LLAMA_CPP_DIR_SEARCHED}")
+    foreach(_tt_var TENSORTRACE_LLAMA_INCLUDE_DIR TENSORTRACE_GGML_INCLUDE_DIR TENSORTRACE_LLAMA_LIBRARY
+                    TENSORTRACE_GGML_LIBRARY TENSORTRACE_GGML_BASE_LIBRARY)
+      unset(${_tt_var} CACHE)
+    endforeach()
+    set(_TENSORTRACE_LLAMA_CPP_DIR_SEARCHED "${LLAMA_CPP_DIR}" CACHE INTERNAL "LLAMA_CPP_DIR of the cached search")
   endif()
+  find_path(TENSORTRACE_LLAMA_INCLUDE_DIR llama.h PATHS "${LLAMA_CPP_DIR}/include" NO_DEFAULT_PATH)
+  find_path(TENSORTRACE_GGML_INCLUDE_DIR ggml.h
+    PATHS "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/include" NO_DEFAULT_PATH)
+  find_library(TENSORTRACE_LLAMA_LIBRARY llama PATHS ${_tt_llama_libdirs} NO_DEFAULT_PATH)
+  find_library(TENSORTRACE_GGML_LIBRARY ggml PATHS ${_tt_llama_libdirs} NO_DEFAULT_PATH)
+  find_library(TENSORTRACE_GGML_BASE_LIBRARY ggml-base PATHS ${_tt_llama_libdirs} NO_DEFAULT_PATH)
+  if(NOT LLAMA_CPP_DIR OR NOT TENSORTRACE_LLAMA_INCLUDE_DIR OR NOT TENSORTRACE_GGML_INCLUDE_DIR OR
+     NOT TENSORTRACE_LLAMA_LIBRARY OR NOT TENSORTRACE_GGML_LIBRARY OR NOT TENSORTRACE_GGML_BASE_LIBRARY)
+    message(FATAL_ERROR
+      "TENSORTRACE_WITH_LLAMA=ON but LLAMA_CPP_DIR='${LLAMA_CPP_DIR}' is not a built llama.cpp: "
+      "need llama.h, ggml.h, libllama, libggml and libggml-base (found: "
+      "'${TENSORTRACE_LLAMA_INCLUDE_DIR}' '${TENSORTRACE_GGML_INCLUDE_DIR}' "
+      "'${TENSORTRACE_LLAMA_LIBRARY}' '${TENSORTRACE_GGML_LIBRARY}' '${TENSORTRACE_GGML_BASE_LIBRARY}').")
+  endif()
+  message(STATUS "llama.cpp: ${TENSORTRACE_LLAMA_LIBRARY}")
+  target_compile_definitions(tensortrace_ggml PUBLIC TTRC_WITH_GGML=1)
+  target_include_directories(tensortrace_ggml SYSTEM PUBLIC
+    "${TENSORTRACE_GGML_INCLUDE_DIR}" "${TENSORTRACE_LLAMA_INCLUDE_DIR}")
+  # Every ggml symbol the bridge uses is defined in libggml-base.
+  target_link_libraries(tensortrace_ggml PUBLIC "${TENSORTRACE_GGML_BASE_LIBRARY}")
+
+  add_executable(llama_cli_example examples/llama_cli_example.cpp)
+  target_link_libraries(llama_cli_example PRIVATE
+    tensortrace_ggml "${TENSORTRACE_LLAMA_LIBRARY}" "${TENSORTRACE_GGML_LIBRARY}")
+  set_target_properties(llama_cli_example PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+    INSTALL_RPATH_USE_LINK_PATH TRUE)
+  tensortrace_set_warnings(llama_cli_example)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -230,3 +269,23 @@ add_executable(tt_ring_dump tests/tools/tt_ring_dump.cpp)
 target_link_libraries(tt_ring_dump PRIVATE tensortrace_core)
 set_target_properties(tt_ring_dump PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tt_ring_dump)
+
+# llama.cpp bridge: the stub's contract, or (TENSORTRACE_WITH_LLAMA=ON) real ggml tensors read
+# back through the ShmReader.
+add_executable(test_ggml_bridge tests/test_ggml_bridge.cpp)
+target_link_libraries(test_ggml_bridge PRIVATE tensortrace_ggml tensortrace_core)
+set_target_properties(test_ggml_bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_ggml_bridge)
+tensortrace_add_test(test_ggml_bridge test_ggml_bridge)
+
+# ---------------------------------------------------------------------------
+# Install: cmake --install <build dir> --prefix <dir>
+# ---------------------------------------------------------------------------
+install(TARGETS tensortrace tensortrace_demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS tensortrace_hook LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS tensortrace_core tensortrace_ggml ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/tensortrace DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+if(TARGET llama_cli_example)
+  install(TARGETS llama_cli_example RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

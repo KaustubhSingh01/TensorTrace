@@ -10,11 +10,13 @@ usage() {
     cat <<'EOF'
 usage: scripts/build.sh [--preset NAME | --debug | --asan | --tsan] [--with-llama LLAMA_CPP_DIR]
 
-  --preset NAME        CMake preset: debug, release (default), asan-ubsan, tsan
+  --preset NAME        CMake preset: debug, release (default), asan-ubsan, tsan, llama
   --debug              same as --preset debug
   --asan               same as --preset asan-ubsan
   --tsan               same as --preset tsan
   --with-llama DIR     build the optional llama.cpp bridge against the llama.cpp tree in DIR
+                       (a checkout built with CMake in DIR/build, or an install prefix);
+                       with --preset llama the build goes to build/llama
 EOF
 }
 

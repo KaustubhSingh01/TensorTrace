@@ -51,14 +51,27 @@ unzip TensorTrace.zip && cd TensorTrace
 
 ### With a real llama.cpp model
 
-```bash
-./scripts/build.sh --with-llama /path/to/llama.cpp/install
+The llama.cpp bridge is optional: it is built against a llama.cpp checkout that was itself built with CMake (verified with llama.cpp v1.2.0, CPU build) and traces the tensors named in an allowlist through llama.cpp's `cb_eval` callback, with no change to llama.cpp.
 
-# in your llama.cpp runner, before llama_decode():
-install_ggml_hook(ctx);
+```bash
+./scripts/build.sh --preset llama --with-llama /path/to/llama.cpp   # -> build/llama
+./build/llama/bin/llama_cli_example -m model.gguf --mode deep --session tt_llama --hold 30
 
 # in a second terminal:
-./build/release/bin/tensortrace
+./build/release/bin/tensortrace --session tt_llama
+```
+
+In your own program, create a tracer and set `cb_eval` before the context is created (`include/tensortrace/ggml_bridge.h`, `examples/llama_cli_example.cpp`):
+
+```c
+ttrc_ggml_tracer* tr = NULL;
+ttrc_ggml_tracer_create(NULL, &tr);           /* allowlist: TTRC_GGML_ALLOW_FAST */
+cparams.cb_eval = ttrc_ggml_eval_callback;
+cparams.cb_eval_user_data = tr;
+/* around every llama_process() call: */
+ttrc_ggml_step_begin(tr, token_index, TTRC_PHASE_DECODE, n_past, n_tokens);
+llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+ttrc_ggml_step_end(tr);
 ```
 
 ### From Python (PyTorch)
@@ -143,9 +156,9 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 
 | File | Purpose |
 |------|---------|
-| `include/shm_protocol.hpp` | Shared data contract: `LayerPacket`, `RingBuffer`, enums, helper strings |
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
-| `src/ggml_bridge.cpp` | Wires llama.cpp's `llama_set_eval_callback` into the hook |
+| `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
+| `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
 | `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
 | `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty |
@@ -153,6 +166,7 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
 | `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring |
+| `tests/test_ggml_bridge.cpp` | Bridge tests: the stub's contract, or real ggml tensors (F32 / F16 / BF16 / Q4_0 / Q8_0 / Q4_K, views, backend buffers) read back through the `ShmReader` |
 | `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
@@ -161,8 +175,8 @@ are shown; smaller terminals (down to 60×16, e.g. 80×24) show one panel with a
 ```
 Model process (llama.cpp or PyTorch)
   │
-  ├── llama_set_eval_callback()   ← public API, zero source modification
-  │     └── ggml_bridge.cpp
+  ├── llama_context_params.cb_eval   ← ggml scheduler callback, no llama.cpp changes
+  │     └── ggml_bridge.cpp (ttrc_ggml_eval_callback)
   │
   └── register_forward_hook()    ← PyTorch API
         └── tensortrace._ffi (ctypes)

@@ -41,13 +41,23 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "TENSORTRACE_SANITIZE": "thread"
       }
+    },
+    {
+      "name": "llama",
+      "displayName": "Release + llama.cpp bridge (LLAMA_CPP_DIR from the environment)",
+      "inherits": "release",
+      "cacheVariables": {
+        "TENSORTRACE_WITH_LLAMA": "ON",
+        "LLAMA_CPP_DIR": "$env{LLAMA_CPP_DIR}"
+      }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
-    { "name": "tsan", "configurePreset": "tsan" }
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "llama", "configurePreset": "llama" }
   ],
   "testPresets": [
     {
@@ -76,6 +86,11 @@
       "environment": {
         "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
       }
+    },
+    {
+      "name": "llama",
+      "configurePreset": "llama",
+      "output": { "outputOnFailure": true }
     }
   ]
 }
