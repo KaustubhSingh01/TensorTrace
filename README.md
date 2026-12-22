@@ -406,6 +406,9 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `benchmarks/bench_overhead.py`, `benchmarks/results/` | Tracer overhead benchmark: baseline vs fast vs deep (tok/s, TTFT, ITL p50 / p95 / p99, peak VRAM or RSS, exact greedy token match, `nvidia-smi` clocks and throttle reasons); the raw JSON of each configuration and the generated `RESULTS.md` |
 | `tests/python/test_bench_overhead.py` | The benchmark end to end on a small synthetic model: rotated rounds, JSON and table, exact token match, argument errors, no ring left behind |
 | `cmake/TensorTraceConfig.cmake.in`, `cmake/test_install_consumer.cmake`, `tests/install_consumer/` | The CMake package (`find_package(TensorTrace)`) and the `install_consumer` test: install into the build tree, build a project against it, run it and the installed binaries |
+| `.github/workflows/ci.yml` | CI: the `debug`, `release`, `asan-ubsan` and `tsan` presets (build + `ctest`, the CLI smoke test on release), the `llama` preset against llama.cpp v1.2.0 built from source, `bash -n` + `ruff`, `pytest` with CPU torch and pyarrow, and the Docker image |
+| `scripts/ci_smoke.sh` | CLI smoke test: a headless demo recorded by `tensortrace record`, `list`, `diff` of the run against itself at zero-error gates, Perfetto / JSONL / CSV exports checked against the recording, and `replay` in an 80×24 pty (`scripts/ci_smoke.sh [BUILD_DIR]`) |
+| `Dockerfile` | CPU image: the build stage builds the `release` preset and runs `ctest`; the runtime stage holds the binaries, `libtensortrace_hook.so` and `run_demo.sh` |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |
 
 ## Architecture
