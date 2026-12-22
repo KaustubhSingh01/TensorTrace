@@ -189,6 +189,43 @@ none was given), 1 when a gate fails, 2 for invalid arguments or a file that can
 completely (a damaged recording is refused, not compared in part). In the JSON report a
 non-finite number is `null`; `identical` tells +inf SNR from a missing value.
 
+### Exporting a recording
+
+`tensortrace export` converts a recording for other tools; `tensortrace-py export-parquet`
+writes it as an Apache Parquet table (the `[parquet]` extra, pyarrow):
+
+```bash
+# Perfetto / Chrome Trace Event JSON: open run.perfetto.json at https://ui.perfetto.dev
+./build/release/bin/tensortrace export run.ttrc
+
+# one JSON object per packet after a manifest header line, or one CSV row per packet
+./build/release/bin/tensortrace export run.ttrc --format jsonl -o run.jsonl
+./build/release/bin/tensortrace export run.ttrc --format csv -o - | head
+
+# typed columns, the run manifest in the file metadata
+.venv/bin/tensortrace-py export-parquet run.ttrc -o run.parquet
+```
+
+In the Perfetto trace the run is one process named after the model, with a thread per phase
+(prefill, decode). Every step is a slice (`prefill step` / `decode step`, as long as the step
+latency), and its layer calls are slices nested inside it by depth: `dur` is the inclusive
+time, and the args hold the shape, dtype, device, inclusive / exclusive ns and the statistics.
+Start offsets are not recorded, so they are reconstructed: children are laid out back to back
+from their parent's start in completion order, and the parent's exclusive time shows as the gap
+after its last child (Perfetto's self time). Anomalies (the producer's bits plus the adaptive
+detector's verdict, exactly as `tensortrace replay` judges the recording; `--no-detect` keeps
+the producer's bits only) are slice args and instant events named `anomaly: <checks>`. A
+`step latency (ms)` counter runs per phase, and the run manifest and the export's counts are in
+the trace metadata (Perfetto: Info and stats → metadata). Timestamps are whole nanoseconds
+written as microseconds with three decimals, which Perfetto reads back exactly, so nested slices
+never overlap.
+
+JSONL and CSV carry the recorded packets as the producer wrote them; Parquet has the JSONL
+columns, flattened (NaN / Inf are null, as in JSONL). Outputs are created 0600, never through a
+symlink, and an existing file is replaced only with `--force`. Exit codes: 0 when the whole
+recording was exported, 1 when it is damaged (the output holds every record before the damage),
+2 for invalid arguments, a recording that cannot be opened or an output that cannot be written.
+
 ## TUI controls
 
 Six panels: TOPOLOGY, STREAM, ATTENTION, METRICS, ANOMALIES and FLAME. From 110×32 all six
@@ -229,18 +266,21 @@ The replay keys are bound only in `tensortrace replay`, where its `?` help lists
 | `hook/hook.cpp` → `libtensortrace_hook.so` | Intercepts layer ops, computes stats, writes packets to POSIX shared memory |
 | `include/tensortrace/ggml_bridge.h`, `src/ggml_bridge.cpp` → `libtensortrace_ggml` | llama.cpp / ggml producer: `cb_eval` callback with a tensor-name allowlist, strided sampling of whole tensors (host reads or bounded `ggml_backend_tensor_get`), F16 / BF16 / quantized dequantization, attention metrics and tiles; a stub when built without llama.cpp |
 | `examples/llama_cli_example.cpp` → `llama_cli_example` | Traces a GGUF model with llama.cpp: greedy decode, fast / deep allowlists, `--trace off` baseline |
-| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files; `diff` of two recordings |
+| `src/tui/panels.cpp`, `src/tui/tui_app.cpp`, `src/cli/main.cpp`, `src/cli/record.cpp`, `src/cli/diff.cpp`, `src/cli/export.cpp` → `tensortrace` | Six-panel FTXUI TUI: pure panel renderers, ~25 Hz live wake-up, signal-safe exit; `record` and `replay` of `.ttrc` files; `diff` of two recordings; `export` to Perfetto / JSONL / CSV |
 | `src/core/diff.cpp` | Cross-run diff: alignment by (phase, token, layer), exact sketch metrics, regression gates, JSON and table reports |
+| `src/core/perfetto.cpp` | Perfetto / Chrome Trace Event export: call trees rebuilt from completion order and depth, exact-nanosecond nesting, anomaly instants, latency counters, run metadata |
 | `src/core/ttrc.cpp` | `.ttrc` files: CRC-32 (IEEE), `TtrcWriter` / `TtrcReader` with header, manifest and per-record checks |
 | `tests/test_ring.cpp` | 15 correctness tests for the ring buffer |
 | `tests/test_tui_headless.cpp` | All six panels rendered offscreen (empty, demo, hostile data), every key, the binary in a pty, `record` / `replay` end to end |
 | `tests/test_ttrc.cpp` | `.ttrc` tests: CRC vectors, byte-identical round trips, every header rejection, truncation at every byte, seeded mutation fuzzing |
 | `tests/test_diff.cpp` | Diff tests: SNR / cosine / L2 on FP32 vectors against closed forms and a long double reference, alignment, every gate, self-diff = 0, damaged files |
-| `tests/python/test_cli_and_diff.py` | End to end: a Python producer → ring → `tensortrace record` → `tensortrace diff`, every metric against a double-precision reference, every exit code |
+| `tests/test_perfetto.cpp` | Perfetto export tests: every document against Perfetto's importer rules, exact layouts, clipping and orphans, anomaly verdicts equal to a `SessionState`'s, metadata, hostile input, the memory guard |
+| `tests/python/test_cli_and_diff.py` | End to end: a Python producer → ring → `tensortrace record` → `tensortrace diff` / `export` / `tensortrace-py export-parquet`, every metric against a double-precision reference, Perfetto traces against the importer's rules and the recorded tree, every exit code |
 | `src/demo/demo_sim.cpp`, `scripts/demo_runner.cpp` → `tensortrace_demo` | Seeded (`--seed 42`) 16-layer prefill + decode simulator: causal and 1×K attention, scripted NaN / outlier / sink / latency / Inf anomalies |
 | `python/tensortrace/_ffi.py` | ctypes binding to the C ABI of `libtensortrace_hook.so` (layouts and constants verified at load) |
 | `python/tensortrace/torch_hook.py` | PyTorch producer: `trace_session` (Fast / Deep mode), batched on-device statistics, CUDA-event timing |
-| `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring |
+| `python/tensortrace/cli.py`, `python/tensortrace/__main__.py` → `tensortrace-py` | Command line: `run-hf` traces one `generate()` of a Hugging Face model (or the offline synthetic tiny model) into a ring; `export-parquet` |
+| `python/tensortrace/parquet_export.py` | `export-parquet`: a recording (decoded by `tensortrace export --format jsonl`) or JSONL as a typed Parquet table |
 | `tests/test_ggml_bridge.cpp` | Bridge tests: the stub's contract, or real ggml tensors (F32 / F16 / BF16 / Q4_0 / Q8_0 / Q4_K, views, backend buffers) read back through the `ShmReader` |
 | `tests/tools/tt_ring_dump.cpp` → `tt_ring_dump` | Test tool: reads a ring with the production `ShmReader` and writes every packet losslessly; `--jsonl` also writes the production JSONL export |
 | `CMakeLists.txt` | Build system — fetches ftxui v5 automatically via FetchContent |

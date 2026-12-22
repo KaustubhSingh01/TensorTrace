@@ -119,7 +119,8 @@ add_library(tensortrace_core STATIC
   src/core/anomaly.cpp
   src/core/session_state.cpp
   src/core/ttrc.cpp
-  src/core/diff.cpp)
+  src/core/diff.cpp
+  src/core/perfetto.cpp)
 target_include_directories(tensortrace_core PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -134,7 +135,7 @@ add_library(tensortrace_tui STATIC
 target_link_libraries(tensortrace_tui PUBLIC tensortrace_core ftxui::screen ftxui::dom ftxui::component)
 tensortrace_set_warnings(tensortrace_tui)
 
-add_executable(tensortrace src/cli/main.cpp src/cli/record.cpp src/cli/diff.cpp)
+add_executable(tensortrace src/cli/main.cpp src/cli/record.cpp src/cli/diff.cpp src/cli/export.cpp)
 target_link_libraries(tensortrace PRIVATE tensortrace_tui)
 set_target_properties(tensortrace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(tensortrace)
@@ -268,6 +269,13 @@ target_link_libraries(test_diff PRIVATE tensortrace_core)
 set_target_properties(test_diff PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 tensortrace_set_warnings(test_diff)
 tensortrace_add_test(test_diff test_diff)
+
+# Perfetto / Chrome Trace Event export: layout, nesting, anomalies, metadata (P3.4).
+add_executable(test_perfetto tests/test_perfetto.cpp)
+target_link_libraries(test_perfetto PRIVATE tensortrace_core)
+set_target_properties(test_perfetto PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+tensortrace_set_warnings(test_perfetto)
+tensortrace_add_test(test_perfetto test_perfetto)
 
 # Offscreen rendering of all six panels + key handling + the live binary in a pseudo-terminal.
 add_executable(test_tui_headless tests/test_tui_headless.cpp)

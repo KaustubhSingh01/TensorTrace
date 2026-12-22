@@ -1,22 +1,31 @@
-"""End to end through the real pipeline (P3.3).
+"""End to end through the real pipeline (P3.3, P3.4).
 
 A Python producer publishes runs through the C ABI into shared-memory rings,
-``tensortrace record`` writes them to ``.ttrc`` files and ``tensortrace diff`` compares them.
-Every metric is checked against a double-precision reference computed here in the engine's
-order (per sketch pair, then pooled per layer), and every exit code of the gates and of bad
+``tensortrace record`` writes them to ``.ttrc`` files, ``tensortrace diff`` compares them and
+``tensortrace export`` / ``tensortrace-py export-parquet`` convert them. Every diff metric is
+checked against a double-precision reference computed here in the engine's order (per sketch
+pair, then pooled per layer); every Perfetto export is checked against the rules of Perfetto's
+JSON importer (whole-nanosecond microsecond timestamps that llround(us * 1000) reads back
+exactly, time order, strict nesting per thread, the metadata events it reads, flat args) and
+against the exact layout of the recorded call tree; every exit code of the gates and of bad
 input is checked.
 """
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
 import random
 import select
+import shutil
 import subprocess
+import sys
 import time
 from array import array
+from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -305,3 +314,380 @@ def test_diff_refuses_bad_input(runs, tt_exe, tmp_path):
     (tmp_path / "text.ttrc").write_bytes(b"this is not a recording, only some text\n")
     res = _diff(tt_exe, tmp_path / "text.ttrc", p["a"])
     assert res.returncode == 2 and "bad magic" in res.stderr
+
+
+# ---- export (P3.4) -------------------------------------------------------------------------------
+# name, depth, inclusive ns, exclusive ns, in completion order: children before their parent.
+NESTED = (
+    ("model.layers.0.self_attn", 2, 3000, 3000),
+    ("model.layers.0.mlp", 2, 5000, 5000),
+    ("model.layers.0", 1, 9000, 1000),
+    ("model.layers.1.self_attn", 2, 2500, 2500),
+    ("model.layers.1.mlp", 2, 4500, 4500),
+    ("model.layers.1", 1, 8000, 1000),
+    ("lm_head", 1, 1500, 1500),
+    ("model", 0, 20000, 1500),
+)
+# The start offsets the exporter reconstructs: children back to back from their parent's start.
+NESTED_START = {
+    "model": 0,
+    "model.layers.0": 0,
+    "model.layers.0.self_attn": 0,
+    "model.layers.0.mlp": 3000,
+    "model.layers.1": 9000,
+    "model.layers.1.self_attn": 9000,
+    "model.layers.1.mlp": 11500,
+    "lm_head": 17000,
+}
+NESTED_LATENCY = 25000
+PERFETTO_METADATA_EVENTS = {"process_name", "thread_name", "thread_sort_index"}
+
+
+def _nested_publisher(lib) -> None:
+    """Two steps of a model tree; step t lasts (t + 1) times as long."""
+    lib.publish_session_meta(
+        "pytest/nested-model", dtype_tag="bf16", n_layers=2, seed=5, manifest={"backend": "pytest"}
+    )
+    for t in range(2):
+        phase = F.PHASE_PREFILL if t == 0 else F.PHASE_DECODE
+        scale = t + 1
+        lib.begin_token(t, phase)
+        for name, depth, incl, excl in NESTED:
+            lib.publish_layer(
+                name,
+                phase=phase,
+                token_index=t,
+                depth=depth,
+                inclusive_ns=incl * scale,
+                exclusive_ns=excl * scale,
+                stats_valid=F.STATS_BASIC | F.STATS_EXCLUSIVE_VALID,
+                mean=0.25,
+                rms=1.0,
+                abs_max=2.0,
+            )
+        lib.end_token(t, phase, n_tokens=7 if t == 0 else 1, override_ns=NESTED_LATENCY * scale)
+
+
+@pytest.fixture(scope="module")
+def nested(ffi, tt_exe, tmp_path_factory):
+    path = tmp_path_factory.mktemp("export") / "nested.ttrc"
+    summary = _record(ffi, tt_exe, path, _nested_publisher)
+    ffi.session_close()
+    return path, summary
+
+
+def _export(exe: Path, *args: object) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(exe), "export", *map(str, args)], capture_output=True, text=True, timeout=60
+    )
+
+
+def _py(*args: object) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "tensortrace", *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _ns(value) -> int:
+    """Whole nanoseconds of a microsecond value, as Perfetto reads it: llround(us * 1000)."""
+    assert isinstance(value, Decimal | int), value
+    ns = Decimal(value) * 1000
+    assert ns == ns.to_integral_value(), f"{value} us is not a whole number of nanoseconds"
+    assert math.floor(float(value) * 1000.0 + 0.5) == int(ns), f"llround({value} * 1000) != {ns}"
+    return int(ns)
+
+
+def _perfetto(text: str) -> dict:
+    """Parses a Perfetto export and checks the rules of Perfetto's JSON importer."""
+    doc = json.loads(text, parse_float=Decimal)
+    assert set(doc) == {"traceEvents", "displayTimeUnit", "metadata"}
+    assert doc["displayTimeUnit"] == "ns" and isinstance(doc["metadata"], dict)
+    last = 0
+    stacks: dict[int, list[int]] = {}
+    for e in doc["traceEvents"]:
+        assert isinstance(e["name"], str) and e["name"], e
+        assert e["pid"] == 1 and isinstance(e["tid"], int) and isinstance(e["args"], dict), e
+        assert all(isinstance(v, str | bool | int | Decimal) for v in e["args"].values()), e
+        if e["ph"] == "M":
+            assert e["name"] in PERFETTO_METADATA_EVENTS and "ts" not in e, e
+            continue
+        ts = _ns(e["ts"])
+        assert ts >= last, f"not in time order: {e}"
+        last = ts
+        if e["ph"] == "X":
+            end = ts + _ns(e["dur"])
+            stack = stacks.setdefault(e["tid"], [])
+            while stack and stack[-1] <= ts:
+                stack.pop()  # ended before this one starts
+            assert not stack or end <= stack[-1], f"partial overlap: {e}"
+            stack.append(end)
+        elif e["ph"] == "i":
+            assert e["s"] == "p", e
+        elif e["ph"] == "C":
+            assert all(isinstance(v, int | Decimal) for v in e["args"].values()), e
+        else:
+            raise AssertionError(f"unexpected ph: {e}")
+    return doc
+
+
+def _damaged_copy(src: Path, dst: Path, record: int) -> Path:
+    """A copy with one payload byte of record ``record`` (1-based) flipped."""
+    data = bytearray(src.read_bytes())
+    meta_len = int.from_bytes(data[16:20], "little")
+    data[24 + meta_len + (record - 1) * RECORD_SIZE + 8 + 100] ^= 0x40
+    dst.write_bytes(bytes(data))
+    return dst
+
+
+def test_export_perfetto_reconstructs_the_call_tree(nested, tt_exe, tmp_path):
+    path, summary = nested
+    out = tmp_path / "nested.json"
+    r = _export(tt_exe, path, "-o", out)
+    assert r.returncode == 0, r.stderr
+    assert f"{summary['packets']} packets -> {out} (perfetto: 2 steps, 16 layer slices" in r.stderr
+    doc = _perfetto(out.read_text(encoding="utf-8"))
+    events = doc["traceEvents"]
+    steps = [e for e in events if e["ph"] == "X" and e["cat"] == "step"]
+    assert [(e["name"], e["tid"], e["args"]["token"]) for e in steps] == [
+        ("prefill step", 11, 0),
+        ("decode step", 12, 1),
+    ]
+    for step in steps:
+        t = step["args"]["token"]
+        scale = t + 1
+        assert _ns(step["dur"]) == NESTED_LATENCY * scale
+        assert step["args"]["latency_ns"] == NESTED_LATENCY * scale
+        assert step["args"]["dur_from"] == "latency" and step["args"]["layer_calls"] == len(NESTED)
+        assert step["args"]["n_tokens"] == (7 if t == 0 else 1)
+        start = _ns(step["ts"])
+        layers = {
+            e["name"]: e
+            for e in events
+            if e["ph"] == "X" and e["cat"] != "step" and e["args"]["token"] == t
+        }
+        assert set(layers) == set(NESTED_START)
+        for name, depth, incl, excl in NESTED:
+            e = layers[name]
+            assert _ns(e["ts"]) - start == NESTED_START[name] * scale, name
+            assert _ns(e["dur"]) == incl * scale, name
+            assert e["args"]["depth"] == depth and e["args"]["exclusive_ns"] == excl * scale
+            assert e["tid"] == step["tid"] and "clipped" not in e["args"]
+    assert _ns(steps[1]["ts"]) >= _ns(steps[0]["ts"]) + _ns(steps[0]["dur"])
+    kinds = {e["name"]: e["cat"] for e in events if e["ph"] == "X"}
+    assert kinds["model.layers.0"] == "block" and kinds["model.layers.0.self_attn"] == "attention"
+    assert kinds["model.layers.1.mlp"] == "mlp" and kinds["lm_head"] == "lm_head"
+    names = {(e["name"], e["tid"]): e["args"] for e in events if e["ph"] == "M"}
+    assert names[("process_name", 1)]["name"].startswith("pytest/nested-model (bf16")
+    assert names[("thread_name", 11)] == {"name": "prefill"}
+    assert names[("thread_name", 12)] == {"name": "decode"}
+    assert names[("thread_sort_index", 11)] == {"sort_index": 1}
+    counters = [e for e in events if e["ph"] == "C"]
+    assert [c["args"] for c in counters] == [
+        {"prefill": Decimal("0.025")},
+        {"decode": Decimal("0.05")},
+    ]
+    m = doc["metadata"]
+    assert (
+        m["tensortrace_format"] == "tensortrace-perfetto" and m["tensortrace_format_version"] == 1
+    )
+    assert m["model"] == "pytest/nested-model" and m["backend"] == "pytest" and m["seed"] == "5"
+    assert m["source"] == "nested.ttrc" and m["packets"] == summary["packets"]
+    assert (m["steps"], m["layer_calls"], m["clipped"], m["orphans"]) == (2, 16, 0, 0)
+    assert m["manifest"]["model_id"] == "pytest/nested-model"
+
+
+def test_export_perfetto_marks_anomalies(runs, tt_exe, tmp_path):
+    """The NaN sample of lm_head at token 2 (its sketch's nan_count) becomes an instant event."""
+    for flags in ((), ("--no-detect",)):
+        out = tmp_path / f"nan{len(flags)}.json"
+        r = _export(tt_exe, runs["paths"]["nan"], "-o", out, *flags)
+        assert r.returncode == 0, r.stderr
+        doc = _perfetto(out.read_text(encoding="utf-8"))
+        marks = [e for e in doc["traceEvents"] if e["ph"] == "i"]
+        assert [(e["name"], e["args"]["layer"], e["args"]["packet"]) for e in marks] == [
+            ("anomaly: nan", "lm_head", "activation_sketch")
+        ]
+        mark = marks[0]
+        assert mark["args"]["token"] == 2 and mark["args"]["nan_count"] == 1 and mark["tid"] == 12
+        lm = [
+            e
+            for e in doc["traceEvents"]
+            if e["ph"] == "X" and e["name"] == "lm_head" and e["args"]["token"] == 2
+        ]
+        assert len(lm) == 1 and mark["ts"] == lm[0]["ts"]
+        assert doc["metadata"]["anomalies"] == 1
+        detector = doc["metadata"]["anomaly_detector"]
+        assert detector.startswith("producer bits only" if flags else "producer bits + adaptive")
+
+
+def test_export_jsonl_csv_and_stdout(runs, tt_exe, tmp_path):
+    a = runs["paths"]["a"]
+    packets = runs["summaries"]["a"]["packets"]
+    r = _export(tt_exe, a, "--format", "jsonl", "-o", tmp_path / "a.jsonl")
+    assert r.returncode == 0 and f"{packets} packets -> " in r.stderr, r.stderr
+    lines = (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    assert header["type"] == "header" and header["format"] == "tensortrace-jsonl"
+    assert header["manifest"]["model_id"] == "pytest/diff-model"
+    objs = [json.loads(x) for x in lines[1:]]
+    assert len(objs) == packets
+    assert Counter(o["type"] for o in objs) == {
+        "session_meta": 1,
+        "layer_stats": 12,
+        "activation_sketch": 12,
+        "token_boundary": 4,
+    }
+    sk = next(o for o in objs if o["type"] == "activation_sketch" and o["layer"] == "lm_head")
+    assert array("f", sk["sketch"]["values"]) == runs["a"][("lm_head", sk["token"])]
+
+    r = _export(tt_exe, a, "--format", "csv", "-o", tmp_path / "a.csv")
+    assert r.returncode == 0, r.stderr
+    with open(tmp_path / "a.csv", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert len(rows) == packets + 1 and all(len(row) == len(rows[0]) for row in rows)
+
+    to_file = tmp_path / "a.json"
+    assert _export(tt_exe, a, "-o", to_file, "-q").returncode == 0
+    r = _export(tt_exe, a, "-o", "-", "-q")
+    assert r.returncode == 0 and r.stderr == ""
+    assert r.stdout == to_file.read_text(encoding="utf-8")  # deterministic
+
+    shm = Path(f"/dev/shm/tensortrace-export-test-{os.getpid()}.json")
+    try:
+        assert _export(tt_exe, a, "-o", shm, "-q").returncode == 0
+        assert shm.stat().st_mode & 0o777 == 0o600
+    finally:
+        shm.unlink(missing_ok=True)
+
+    copy = tmp_path / "copy.ttrc"
+    shutil.copyfile(a, copy)
+    assert _export(tt_exe, copy, "-q").returncode == 0
+    _perfetto((tmp_path / "copy.perfetto.json").read_text(encoding="utf-8"))  # default name
+
+
+def test_export_refuses_bad_input(runs, tt_exe, tmp_path):
+    a = runs["paths"]["a"]
+    usage = (
+        (),
+        ("--format", "xml", a),
+        (a, a),
+        ("--format", "jsonl", "--no-detect", a),
+        ("--format", "csv", "--drift-window", "8", a),
+        ("--bogus", a),
+        (a, "-o"),
+        (a, "-o", ""),
+    )
+    for args in usage:
+        r = _export(tt_exe, *args)
+        assert r.returncode == 2 and "tensortrace export:" in r.stderr, (args, r.stderr)
+    assert _export(tt_exe, "--help").returncode == 0
+
+    r = _export(tt_exe, tmp_path / "missing.ttrc")
+    assert r.returncode == 2 and "missing.ttrc" in r.stderr
+    text = tmp_path / "text.ttrc"
+    text.write_text("not a recording\n" * 10)
+    r = _export(tt_exe, text)
+    assert r.returncode == 2 and "bad magic" in r.stderr
+
+    out = tmp_path / "kept.json"
+    out.write_text("keep")
+    r = _export(tt_exe, a, "-o", out)
+    assert r.returncode == 2 and "exists (use --force" in r.stderr and out.read_text() == "keep"
+    assert _export(tt_exe, a, "-o", out, "--force", "-q").returncode == 0
+    _perfetto(out.read_text(encoding="utf-8"))
+    size = a.stat().st_size
+    r = _export(tt_exe, a, "-o", a, "--force")
+    assert r.returncode == 2 and "is the recording itself" in r.stderr and a.stat().st_size == size
+
+    damaged = _damaged_copy(a, tmp_path / "damaged.ttrc", 3)
+    r = _export(tt_exe, damaged, "-o", tmp_path / "damaged.json")
+    assert r.returncode == 1, r.stderr
+    assert "record 3" in r.stderr and "holds the 2 packets before it" in r.stderr
+    doc = _perfetto((tmp_path / "damaged.json").read_text(encoding="utf-8"))
+    assert doc["metadata"]["packets"] == 2
+    cut = tmp_path / "cut.ttrc"
+    cut.write_bytes(a.read_bytes()[: a.stat().st_size - RECORD_SIZE // 2])
+    r = _export(tt_exe, cut, "--format", "jsonl", "-o", tmp_path / "cut.jsonl")
+    assert r.returncode == 1 and "truncated" in r.stderr, r.stderr
+    lines = (tmp_path / "cut.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == runs["summaries"]["a"]["packets"]  # the header + all but the cut record
+
+
+def test_export_parquet(runs, tt_exe, tmp_path):
+    pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    a = runs["paths"]["a"]
+    packets = runs["summaries"]["a"]["packets"]
+    out = tmp_path / "a.parquet"
+    r = _py("export-parquet", a, "-o", out, "--tensortrace", tt_exe)
+    assert r.returncode == 0, r.stderr
+    assert f"{packets} packets -> {out}" in r.stderr
+    table = pq.read_table(out)
+    assert table.num_rows == packets
+    meta = table.schema.metadata
+    assert meta[b"tensortrace.format"] == b"tensortrace-parquet"
+    assert meta[b"tensortrace.source"] == b"a.ttrc"
+    assert json.loads(meta[b"tensortrace.manifest"])["model_id"] == "pytest/diff-model"
+    rows = table.to_pylist()
+    assert Counter(row["type"] for row in rows) == {
+        "session_meta": 1,
+        "layer_stats": 12,
+        "activation_sketch": 12,
+        "token_boundary": 4,
+    }
+    sk = next(
+        row
+        for row in rows
+        if row["type"] == "activation_sketch" and row["layer"] == "lm_head" and row["token"] == 1
+    )
+    assert array("f", sk["sketch_values"]) == runs["a"][("lm_head", 1)]
+    assert (sk["sketch_stride"], sk["sketch_count"], sk["numel"]) == (4, VALUES, 4 * VALUES)
+    st = next(
+        row
+        for row in rows
+        if row["type"] == "layer_stats"
+        and row["layer"] == "model.layers.0.mlp"
+        and row["token"] == 3
+    )
+    assert (st["rms"], st["mean"], st["inclusive_ns"], st["phase"]) == (1.75, 0.5, 1000, "decode")
+    assert all(row["latency_ns"] is not None for row in rows if row["type"] == "token_boundary")
+    meta_row = next(row for row in rows if row["type"] == "session_meta")
+    assert meta_row["model"] == "pytest/diff-model" and meta_row["seed"] == 11
+
+    # The same table from JSONL (no binary needed), and the binary found next to the library.
+    jl = tmp_path / "a.jsonl"
+    assert _export(tt_exe, a, "--format", "jsonl", "-o", jl, "-q").returncode == 0
+    r = _py("export-parquet", jl, "-o", tmp_path / "a2.parquet", "-q")
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    assert pq.read_table(tmp_path / "a2.parquet").to_pylist() == rows
+    r = _py("export-parquet", runs["paths"]["nan"], "-o", tmp_path / "nan.parquet")
+    assert r.returncode == 0, r.stderr
+    nan_rows = pq.read_table(tmp_path / "nan.parquet").to_pylist()
+    sk = next(
+        row
+        for row in nan_rows
+        if row["type"] == "activation_sketch" and row["layer"] == "lm_head" and row["token"] == 2
+    )
+    assert sk["sketch_values"][5] is None and sk["nan_count"] == 1 and "nan" in sk["anomalies"]
+
+    shm = Path(f"/dev/shm/tensortrace-parquet-test-{os.getpid()}.parquet")
+    try:
+        assert _py("export-parquet", a, "-o", shm, "-q").returncode == 0
+        assert shm.stat().st_mode & 0o777 == 0o600
+    finally:
+        shm.unlink(missing_ok=True)
+
+    r = _py("export-parquet", a, "-o", out)
+    assert r.returncode == 2 and "exists (use --force" in r.stderr
+    assert _py("export-parquet", a, "-o", out, "--force", "-q").returncode == 0
+    damaged = _damaged_copy(a, tmp_path / "damaged.ttrc", 3)
+    r = _py("export-parquet", damaged, "-o", tmp_path / "damaged.parquet")
+    assert r.returncode == 1 and "record 3" in r.stderr, r.stderr
+    assert pq.read_table(tmp_path / "damaged.parquet").num_rows == 2
+    text = tmp_path / "text.bin"
+    text.write_bytes(b"\x00binary")
+    r = _py("export-parquet", text)
+    assert r.returncode == 2 and "neither a .ttrc recording" in r.stderr

@@ -3,6 +3,7 @@
     tensortrace-py run-hf --model Qwen/Qwen2.5-0.5B-Instruct --prompt "Why is the sky blue?"
     tensortrace-py run-hf --model ./my-local-model --mode deep --max-new-tokens 16
     tensortrace-py run-hf --synthetic-tiny --mode deep        # offline, nothing downloaded
+    tensortrace-py export-parquet run.ttrc -o run.parquet      # needs the [parquet] extra
 
 ``--model`` takes any Hugging Face model id or local directory; nothing is assumed about which
 models exist. ``--synthetic-tiny`` builds a small random Qwen2-architecture model instead,
@@ -12,8 +13,9 @@ Watch it live from another terminal with ``tensortrace`` (it attaches to the new
 or ``tensortrace --session NAME`` (the name is printed when tracing starts). The ring exists
 while the run lasts: ``--hold SECONDS`` keeps it open afterwards.
 
-Exit status: 0 success, 1 runtime failure (model load, device, tracer), 2 usage error,
-130 / 143 / 129 after SIGINT / SIGTERM / SIGHUP (hooks removed and the ring unlinked first).
+Exit status: 0 success, 1 runtime failure (model load, device, tracer; export-parquet: a
+damaged recording, converted up to the damage), 2 usage error, 130 / 143 / 129 after SIGINT /
+SIGTERM / SIGHUP (hooks removed and the ring unlinked first).
 """
 
 from __future__ import annotations
@@ -109,6 +111,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--hold", type=float, default=0.0, help="keep the ring open this many seconds afterwards"
     )
     run.add_argument("--json", action="store_true", help="print a JSON summary on stdout")
+
+    pq = sub.add_parser(
+        "export-parquet",
+        help="convert a recording to an Apache Parquet table (one row per packet)",
+        description=(
+            "Convert a .ttrc recording (tensortrace record), or JSONL from tensortrace export, to "
+            "Apache Parquet: one row per packet, typed columns, the run manifest in the file "
+            "metadata. Needs the [parquet] extra (pyarrow); .ttrc files are decoded by the "
+            "tensortrace binary."
+        ),
+    )
+    pq.add_argument("input", metavar="FILE", help=".ttrc recording or tensortrace JSONL")
+    pq.add_argument(
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="output file (default: FILE with .ttrc / .jsonl replaced by .parquet)",
+    )
+    pq.add_argument("--force", action="store_true", help="replace an existing output file")
+    pq.add_argument(
+        "--tensortrace",
+        metavar="PATH",
+        help="the tensortrace binary (default: $TENSORTRACE_BIN, bin/ next to the library, PATH)",
+    )
+    pq.add_argument("-q", "--quiet", action="store_true", help="no summary line on stderr")
     return parser
 
 
@@ -123,6 +150,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     for sig in handled:
         signal.signal(sig, _raise_exit)
     try:
+        if args.command == "export-parquet":
+            from . import parquet_export
+
+            return parquet_export.main(args)
         return run_hf(args)
     except UsageError as exc:
         print(f"tensortrace-py: {exc}", file=sys.stderr)

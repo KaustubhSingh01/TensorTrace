@@ -4,6 +4,7 @@
 //   tensortrace record -o FILE [options]          (src/cli/record.cpp)
 //   tensortrace replay FILE [--speed X] [--paused] [--hz N] [--export-dir DIR] [anomaly options]
 //   tensortrace diff A.ttrc B.ttrc [--format table|json] [gates]  (src/cli/diff.cpp)
+//   tensortrace export FILE [--format perfetto|jsonl|csv] [-o PATH]  (src/cli/export.cpp)
 //
 // Exit codes: 0 after q, 128 + signal after SIGINT / SIGTERM / SIGHUP, 1 when the terminal
 // cannot be used (or, for replay, the file cannot be read), 2 for invalid arguments.
@@ -26,9 +27,11 @@ void usage(std::FILE* f) {
                  "       tensortrace record -o FILE [...]   record a live session to a .ttrc file\n"
                  "       tensortrace replay FILE [...]      replay a .ttrc file in the TUI\n"
                  "       tensortrace diff A B [...]         compare two .ttrc files (CI gates)\n"
+                 "       tensortrace export FILE [...]      convert a .ttrc file (perfetto, jsonl, csv)\n"
                  "\n"
                  "Attach the six-panel TUI to a live TensorTrace session (shared-memory ring).\n"
-                 "tensortrace record --help, replay --help and diff --help describe the others.\n"
+                 "tensortrace record --help, replay --help, diff --help and export --help\n"
+                 "describe the others.\n"
                  "\n"
                  "options:\n"
                  "  --session NAME    ring to attach to, e.g. /tt_1234_0badf00d (default:\n"
@@ -204,6 +207,7 @@ int main(int argc, char** argv) {
         if (cmd == "record") return tt::cli::record_main(argc - 1, argv + 1);
         if (cmd == "replay") return tt::cli::replay_main(argc - 1, argv + 1);
         if (cmd == "diff") return tt::cli::diff_main(argc - 1, argv + 1);
+        if (cmd == "export") return tt::cli::export_main(argc - 1, argv + 1);
     }
     return attach_main(argc, argv);
 }
