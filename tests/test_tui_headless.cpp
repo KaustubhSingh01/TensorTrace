@@ -256,11 +256,13 @@ struct DemoResult {
 };
 
 // Runs the seeded simulator into a fresh ring and feeds every packet to `s` (may be null).
+// 8192 slots (36.7 MB) hold a whole 48-token request (8086 packets) even undrained, and fit
+// the 64 MB /dev/shm of a container such as a `docker build` step.
 DemoResult run_demo(const tt::demo::DemoOptions& o, tt::SessionState* s) {
     DemoResult r;
     r.session = unique_name("tuitest");
     auto cfg = make<ttrc_session_config>();
-    cfg.capacity = 1u << 15;
+    cfg.capacity = 1u << 13;
     cfg.shm_name = r.session.c_str();
     if (ttrc_session_open(&cfg) != TTRC_OK) return r;
     bool ok = true;

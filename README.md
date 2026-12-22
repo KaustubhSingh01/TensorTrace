@@ -64,8 +64,8 @@ test suite (`TT_TUI_DUMP=DIR ctest --preset release -R test_tui_headless`).</sub
 | Live TUI | Six panels (topology, packet stream, attention heatmap, metrics, anomalies, flame graph) at ~25 Hz: all six from 110×32, one at a time down to 60×16 | Offscreen renders at 60×16 to 200×60, every key, and the binary in a pty |
 | Record, replay, diff, export | `.ttrc` recordings (CRC-32 per packet), replay into the TUI, per-layer diffs with CI gates, Perfetto / JSONL / CSV / Parquet exports | Verified end to end; damaged recordings fuzzed byte by byte |
 | Install | `cmake --install`, a CMake package (`find_package(TensorTrace)`), an editable Python package | Verified (a consumer project is built and run against the installed package) |
-| Docker image | `Dockerfile`: release build + `ctest`, demo as the default command | Written, **not built** (no Docker on the development machine) |
-| CI | `.github/workflows/ci.yml`: every preset, sanitizers, llama.cpp, lint, pytest, Docker | Each job's commands were run locally; the workflow itself first runs on GitHub with the pull request |
+| Docker image | `Dockerfile`: release build + `ctest`, demo as the default command | **Not built on the development machine** (no Docker); the CI `docker` job builds it, runs `ctest` in it and runs its binaries |
+| CI | `.github/workflows/ci.yml`: every preset, sanitizers, llama.cpp, lint, pytest, Docker | Runs on GitHub Actions for pushes to `main` and `feat/**` and for pull requests; each job's commands were also run locally |
 
 ## Quick start: the demo, no GPU or model
 
@@ -529,7 +529,9 @@ export TENSORTRACE_LIB=~/.local/tensortrace/lib/libtensortrace_hook.so  # e.g. a
 
 `docker build -t tensortrace .` builds the release preset, runs ctest and keeps the binaries in
 a runtime image whose default command is the demo (`docker run --rm -it tensortrace`). It has
-not been built on the development machine, which has no Docker.
+not been built on the development machine, which has no Docker; the CI `docker` job builds it
+and runs its binaries. A container's `/dev/shm` is 64 MB unless `docker run --shm-size` raises
+it: rings of up to 8192 slots (37 MB) fit.
 
 ## Testing and CI
 
@@ -572,8 +574,8 @@ sanitized library.
 - **Overhead is real.** Fast mode cost 5.3 % and deep mode 18.9 % on Qwen2.5-0.5B on the CPU, and
   up to +98 % on a tiny model whose decode step takes 8 ms. The GPU figures were measured under a
   210 MHz clock cap and say nothing about full clocks.
-- **Unverified paths.** llama.cpp with GPU offload, the Docker image and the GitHub Actions
-  workflow have not been run.
+- **Unverified paths.** llama.cpp with GPU offload has not been run. The Docker image has been
+  built and run only by the CI `docker` job, never on the development machine.
 - **Readers can lose packets.** A reader more than a ring's capacity behind drops the oldest
   packets (counted on the status bar and in `record --json`) rather than slowing the producer;
   raise the capacity with `TENSORTRACE_CAPACITY` (default 1024 slots, 4.6 MB).
