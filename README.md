@@ -413,12 +413,14 @@ tokens, pooled over the rounds. Only the producer runs: no TUI or recorder reads
 run is timed. The raw runs (token IDs, environment, `nvidia-smi` samples) are in
 `benchmarks/results/`, with `RESULTS.md` generated from them.
 
-Measured on 2026-12-22 at commit `fab8a18`: AMD Ryzen 7 7840HS (PyTorch with 8 threads), NVIDIA
-GeForce RTX 4050 Laptop GPU (driver 580.88), WSL2 (kernel 6.6.87.1), Python 3.12.3, torch
-2.14.1+cu130, transformers 5.27.1. Synthetic: a randomly initialised Qwen2-architecture model
-(8 layers, hidden 256, 9.7 M parameters), prompt 64 tokens, 64 new tokens, 5 rounds.
-Qwen2.5-0.5B-Instruct (494 M parameters, revision `7ae5576`): the default chat prompt of
-`tensortrace-py run-hf` (43 tokens), 32 new tokens, 3 rounds.
+The CPU rows were measured on 2026-12-22 at commit `fab8a18` and the GPU rows on 2026-12-23 at
+commit `f5a045f` (between the two, only the hook library's ring mapping changed: `6bcd536`), on
+an AMD Ryzen 7 7840HS (PyTorch with 8 threads), NVIDIA GeForce RTX 4050 Laptop GPU (driver
+580.88), WSL2 (kernel 6.6.87.1), Python 3.12.3, torch 2.14.1+cu130, transformers 5.27.1.
+Synthetic: a randomly initialised Qwen2-architecture model (8 layers, hidden 256, 9.7 M
+parameters), prompt 64 tokens, 64 new tokens, 5 rounds. Qwen2.5-0.5B-Instruct (494 M parameters,
+revision `7ae5576`): the default chat prompt of `tensortrace-py run-hf` (43 tokens), 32 new
+tokens, 3 rounds.
 
 | Backend / Model | Mode | tok/s | Overhead % | TTFT (ms) | ITL p50/p95/p99 (ms) | Peak VRAM / RSS | Greedy Match |
 |---|---|---|---|---|---|---|---|
@@ -428,21 +430,24 @@ Qwen2.5-0.5B-Instruct (494 M parameters, revision `7ae5576`): the default chat p
 | PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | baseline | 6.85 | 0.0 (reference) | 213.1 | 141.80 / 152.55 / 193.69 | 2,622 MiB RSS | reference (3/3 runs identical) |
 | PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | fast | 6.50 | +5.3 | 290.0 | 148.91 / 158.28 / 167.69 | 2,799 MiB RSS | exact (3/3 runs) |
 | PyTorch cpu f32 / Qwen2.5-0.5B-Instruct | deep | 5.61 | +18.9 | 411.4 | 164.33 / 196.47 / 237.01 | 2,928 MiB RSS | exact (3/3 runs) |
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | baseline | 3.21 | 0.0 (reference) | 425.9 | 306.75 / 312.09 / 322.54 | 964 MiB VRAM | reference (3/3 runs identical) |
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | fast | 2.85 | +13.0 | 563.5 | 343.80 / 353.63 / 370.73 | 1,141 MiB VRAM | exact (3/3 runs) |
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | deep | 2.22 | +45.4 | 757.4 | 439.89 / 450.41 / 547.09 | 1,243 MiB VRAM | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | baseline | 47.91 | 0.0 (reference) | 24.1 | 20.44 / 23.11 / 26.06 | 964 MiB VRAM | reference (3/3 runs identical) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | fast | 36.10 | +33.4 | 34.6 | 28.00 / 29.84 / 33.33 | 1,141 MiB VRAM | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | deep | 22.07 | +115.6 | 59.5 | 44.52 / 47.93 / 52.19 | 1,243 MiB VRAM | exact (3/3 runs) |
 
-**GPU clock cap.** The GPU rows were measured with the GPU held at a 210 MHz SM clock (its maximum
-is 3105 MHz): in all 406 `nvidia-smi` samples taken while they ran, the software power cap was
-active, with a power reading of 77.2–78.1 W against a 50.0 W enforced limit; the GPU stayed in
-P-states P3–P5, and 400 of the samples also reported software thermal slowdown at 44–48 °C. The
-cause was not investigated. The GPU tok/s therefore come from a GPU at 7 % of its maximum SM clock
-(the CPU runs the same model faster here), and the GPU overhead percentages compare the three modes
-under that cap only: they are not the overhead at full clocks, which was not measured.
+**GPU clocks.** No clock cap was active while the GPU rows ran: none of the 34 `nvidia-smi` samples
+taken during them reported a software power cap, a hardware slowdown or a thermal slowdown (the
+only clock-event reason was GPU idle, in 28 samples). The GPU stayed in P0 at an SM clock of
+1230–2580 MHz (its maximum is 3105 MHz) and an 8000 MHz memory clock, drawing 9.0–31.2 W against
+an enforced limit of 85.8–95.2 W, at 5–51 % utilisation and 43–45 °C. These rows replace a run of
+2026-12-22 (commit `fab8a18`) in which the SM clock was 210 MHz and the software power cap active
+in every sample; that run generated the same token IDs, and its JSON is in the git history.
 
-The relative overhead depends on how long a step takes: the synthetic model's decode step takes
-about 8 ms, so the tracer's work per hooked module (statistics, packets) is a large share of it, while on
-Qwen2.5-0.5B on the CPU (about 140 ms per token) fast mode costs 5.3 % and deep mode 18.9 %.
+The relative overhead depends on how long a step takes. On Qwen2.5-0.5B the tracer adds about the
+same time per token on both devices: the ITL p50 grows by 7.1 ms (fast) and 22.5 ms (deep) on the
+CPU and by 7.6 ms and 24.1 ms on the GPU, whose step is about 7 times shorter (20.4 ms against
+141.8 ms), so the same work costs 33.4 % and 115.6 % there against 5.3 % and 18.9 % on the CPU.
+The synthetic model's decode step takes about 8 ms, so the tracer's work per hooked module
+(statistics, packets) is a large share of it too.
 
 ```bash
 # reproduce (results go to benchmarks/results/; RESULTS.md is regenerated)
@@ -588,9 +593,9 @@ sanitized library.
   outlier between sampled positions can be missed.
 - **Attention capture needs eager attention.** SDPA and FlashAttention return no weights; deep
   mode also caps the prompt at `--max-prompt-tokens` (default 128).
-- **Overhead is real.** Fast mode cost 5.3 % and deep mode 18.9 % on Qwen2.5-0.5B on the CPU, and
-  up to +98 % on a tiny model whose decode step takes 8 ms. The GPU figures were measured under a
-  210 MHz clock cap and say nothing about full clocks.
+- **Overhead is real.** Fast mode cost 5.3 % and deep mode 18.9 % on Qwen2.5-0.5B on the CPU, but
+  33.4 % and 115.6 % on the RTX 4050, where a token takes about 20 ms, and 29.7 % and 98.1 % on a
+  tiny model whose decode step takes 8 ms.
 - **Unverified paths.** llama.cpp with GPU offload has not been run. The Docker image has been
   built and run only by the CI `docker` job, never on the development machine.
 - **Readers can lose packets.** A reader more than a ring's capacity behind drops the oldest

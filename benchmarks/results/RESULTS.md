@@ -14,15 +14,15 @@ Qwen/Qwen2.5-0.5B-Instruct · AMD Ryzen 7 7840HS w/ Radeon 780M Graphics · f32 
 
 ### qwen2.5-0.5b-instruct-cuda-bf16
 
-Qwen/Qwen2.5-0.5B-Instruct · NVIDIA GeForce RTX 4050 Laptop GPU · bf16 · eager attention · prompt 43 tokens · 32 new tokens (greedy) · 3 rounds · 2026-12-22 17:19 UTC · commit `fab8a18`
+Qwen/Qwen2.5-0.5B-Instruct · NVIDIA GeForce RTX 4050 Laptop GPU · bf16 · eager attention · prompt 43 tokens · 32 new tokens (greedy) · 3 rounds · 2026-12-23 19:33 UTC · commit `f5a045f`
 
 | Backend / Model | Mode | tok/s | Overhead % | TTFT (ms) | ITL p50/p95/p99 (ms) | Peak VRAM / RSS | Greedy Match |
 |---|---|---|---|---|---|---|---|
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | baseline | 3.21 | 0.0 (reference) | 425.9 | 306.75 / 312.09 / 322.54 | 964 MiB VRAM | reference (3/3 runs identical) |
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | fast | 2.85 | +13.0 | 563.5 | 343.80 / 353.63 / 370.73 | 1,141 MiB VRAM | exact (3/3 runs) |
-| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | deep | 2.22 | +45.4 | 757.4 | 439.89 / 450.41 / 547.09 | 1,243 MiB VRAM | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | baseline | 47.91 | 0.0 (reference) | 24.1 | 20.44 / 23.11 / 26.06 | 964 MiB VRAM | reference (3/3 runs identical) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | fast | 36.10 | +33.4 | 34.6 | 28.00 / 29.84 / 33.33 | 1,141 MiB VRAM | exact (3/3 runs) |
+| PyTorch cuda bf16 / Qwen2.5-0.5B-Instruct | deep | 22.07 | +115.6 | 59.5 | 44.52 / 47.93 / 52.19 | 1,243 MiB VRAM | exact (3/3 runs) |
 
-GPU while timed (406 `nvidia-smi` samples over every mode): SM clock 210 MHz (max 3105 MHz), memory clock 810–7000 MHz, P-state P3, P4, P5, power draw 77.2–78.1 W (enforced limit 50.0 W), utilisation 6–100 %, temperature 44–48 °C; software power cap active in 406/406 samples, thermal / hardware slowdown in 400/406.
+GPU while timed (34 `nvidia-smi` samples over every mode): SM clock 1230–2580 MHz (max 3105 MHz), memory clock 8000 MHz, P-state P0, power draw 9.0–31.2 W (enforced limit 85.8–95.2 W), utilisation 5–51 %, temperature 43–45 °C; software power cap active in 0/34 samples, thermal / hardware slowdown in 0/34.
 
 ### synthetic-cpu-f32
 
