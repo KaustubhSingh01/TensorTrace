@@ -297,6 +297,15 @@ the trace metadata (Perfetto: Info and stats → metadata). Timestamps are whole
 written as microseconds with three decimals, which Perfetto reads back exactly, so nested slices
 never overlap.
 
+![The Perfetto UI with the demo's trace loaded and the slice model.layers.7.self_attn selected, showing its details and arguments](docs/media/perfetto-trace.png)
+
+<sub>The demo recording's Perfetto export (`docs/PORTFOLIO_DEMO.md`) in the Perfetto UI: process
+`tensortrace-demo/sim-16L (bf16, cpu)`, 4 s 839 ms. The selected slice is
+`model.layers.7.self_attn` on the decode thread (token 28, 669 µs). Its arguments include the
+shape (1x1x2048), dtype (bf16), device (cpu), inclusive and exclusive ns, the statistics (mean,
+std, rms, min, max, sparsity, kurtosis), the NaN / Inf counts and the attention entropy, max
+weight and sink mass.</sub>
+
 JSONL and CSV carry the recorded packets as the producer wrote them; Parquet has the JSONL
 columns, flattened (NaN / Inf are null, as in JSONL). Outputs are created 0600, never through a
 symlink, and an existing file is replaced only with `--force`. Exit codes: 0 when the whole
