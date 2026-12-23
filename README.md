@@ -7,6 +7,14 @@ and draws them live in a six-panel terminal UI. A run can be recorded, replayed,
 another run (a bf16 reference against a quantized build, with SNR / cosine / relative-L2 gates
 for CI) and exported to Perfetto.
 
+![TensorTrace's terminal UI during the demo: six live panels, the attention heads, the flame graph zoomed in, the anomaly list and the key help](docs/media/tensortrace-demo.gif)
+
+<sub>`tensortrace demo` in a 120×36 terminal, following the 20-second tour in
+`docs/PORTFOLIO_DEMO.md`: the attention heads (`3`, `n`), the flame graph's scope and zoom
+(`6`, `s`, `f`), the anomalies (`5`), the key help (`?`) and a clean exit (`q`). A script
+pressed the keys at the tour's timings, and [agg](https://github.com/asciinema/agg) 1.9.0
+rendered the recording.</sub>
+
 ```
 ╭ TOPOLOGY  83 layers · 85 node… ──╮╭ STREAM  8.1k packets · live ─────────────────────────────────────────────────────╮
 │ ▾ model                          ││      ID TIME         TYPE P  TOKEN LAYER / DETAIL               LATENCY FLAGS    │
